@@ -1,0 +1,25 @@
+{
+  "model": "opusplan",
+  "env": {
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
+  },
+  "teammateMode": "tmux",
+  "extraKnownMarketplaces": {
+    "claude-plugins-official": {
+      "source": {
+        "source": "github",
+        "repo": "anthropics/claude-plugins-official"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "context7@claude-plugins-official": true
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "sh .claude/statusline-command.sh"
+  },
+  "permissions": {
+    "defaultMode": "default"
+  }
+}
