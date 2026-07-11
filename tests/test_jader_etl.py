@@ -1,0 +1,162 @@
+"""jader_etl のテスト。
+
+合成 JADER データ(cp932・全角括弧の列名)で ETL からシグナル検出までを検証する。
+意図的な罠として、DEMO に存在しない識別番号を DRUG/REAC に混入させ、
+2x2 の母集団が常に v_case(DEMO 由来)に揃うことを確認する。
+"""
+
+import csv
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from src import jader_etl as etl
+
+CASES = [f"C{i:03d}" for i in range(1, 101)]
+
+
+def _write_cp932(path: Path, rows: list[list[str]]) -> None:
+    with open(path, "w", encoding="cp932", newline="") as f:
+        csv.writer(f).writerows(rows)
+
+
+def make_fixture_csvs(out_dir: Path) -> None:
+    """症例100件の合成データ。薬A×事象E で a=10, b=10, c=5, d=75 になるよう設計。"""
+    demo = [["識別番号", "性別", "年齢"]] + [[c, "男性", "60歳代"] for c in CASES]
+
+    drug = [["識別番号", "医薬品(一般名)", "医薬品(販売名)", "医薬品の関与"]]
+    drug += [[c, "薬A", "薬Aブランド", "被疑薬"] for c in CASES[:20]]
+    drug += [[c, "薬B", "薬Bブランド", "併用薬"] for c in CASES[20:40]]
+    drug.append(["C001", "薬A", "薬Aブランド", "被疑薬"])  # 重複レコード(累積配布の再現)
+    drug.append(["X998", "薬A", "薬Aブランド", "被疑薬"])  # DEMO に存在しない症例
+
+    reac = [["識別番号", "有害事象", "転帰"]]
+    reac += [[c, "事象E", "回復"] for c in CASES[:10]]  # 薬A使用者のうち10例
+    reac += [[c, "事象E", "回復"] for c in CASES[40:45]]  # 非使用者5例
+    reac += [[c, "事象F", "回復"] for c in CASES[50:60]]
+    reac.append(["X999", "事象E", "回復"])  # DEMO に存在しない症例
+
+    hist = [["識別番号", "原疾患等"]] + [[c, "高血圧"] for c in CASES[:5]]
+
+    _write_cp932(out_dir / "demo202601.csv", demo)
+    _write_cp932(out_dir / "drug202601.csv", drug)
+    _write_cp932(out_dir / "reac202601.csv", reac)
+    _write_cp932(out_dir / "hist202601.csv", hist)
+
+
+@pytest.fixture(scope="module")
+def fixture_dir(tmp_path_factory) -> Path:
+    d = tmp_path_factory.mktemp("jader_csvs")
+    make_fixture_csvs(d)
+    return d
+
+
+@pytest.fixture(scope="module")
+def db_path(tmp_path_factory, fixture_dir) -> Path:
+    """ZIP 経由で DB を構築(ZIP 展開パスも同時に検証)。"""
+    zip_path = tmp_path_factory.mktemp("jader_zip") / "jader.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for p in fixture_dir.glob("*.csv"):
+            zf.write(p, p.name)
+    db = tmp_path_factory.mktemp("jader_db") / "jader.duckdb"
+    etl.build_database(zip_path, db)
+    return db
+
+
+@pytest.fixture(scope="module")
+def con(db_path):
+    con = etl.connect(db_path)
+    yield con
+    con.close()
+
+
+# --- 列名解決 -------------------------------------------------------------------
+def test_resolve_column_normalizes_width():
+    # 全角括弧の実列名を半角括弧の候補で解決できる
+    cols = ["識別番号", "医薬品(一般名)", "医薬品の関与"]
+    assert etl.resolve_column(cols, ["医薬品(一般名)"]) == "医薬品(一般名)"
+
+
+def test_resolve_column_partial_match():
+    assert etl.resolve_column(["医薬品(一般名)"], ["一般名"]) == "医薬品(一般名)"
+
+
+def test_resolve_column_missing_returns_none():
+    assert etl.resolve_column(["識別番号"], ["有害事象"]) is None
+
+
+# --- ETL ------------------------------------------------------------------------
+def test_build_counts(con):
+    # DEMO に無い X998/X999 は母集団に入らない
+    assert con.execute("SELECT COUNT(*) FROM v_case").fetchone()[0] == 100
+    assert con.execute("SELECT COUNT(DISTINCT drug) FROM v_case_drug").fetchone()[0] == 2
+    assert con.execute("SELECT COUNT(DISTINCT event) FROM v_case_event").fetchone()[0] == 2
+
+
+def test_build_from_folder(tmp_path, fixture_dir):
+    # ZIP でなく展開済みフォルダでも構築できる
+    db = tmp_path / "jader.duckdb"
+    etl.build_database(fixture_dir, db)
+    with etl.connect(db) as c:
+        assert c.execute("SELECT COUNT(*) FROM v_case").fetchone()[0] == 100
+
+
+def test_missing_table_raises(tmp_path):
+    d = tmp_path / "csvs"
+    d.mkdir()
+    _write_cp932(d / "demo202601.csv", [["識別番号"], ["C001"]])
+    with pytest.raises(FileNotFoundError, match="drug"):
+        etl.build_database(d, tmp_path / "x.duckdb")
+
+
+def test_empty_csv_raises(tmp_path, fixture_dir):
+    d = tmp_path / "csvs"
+    d.mkdir()
+    for p in fixture_dir.glob("*.csv"):
+        (d / p.name).write_bytes(p.read_bytes())
+    _write_cp932(d / "demo202601.csv", [["識別番号", "性別", "年齢"]])  # ヘッダのみ
+    with pytest.raises(ValueError, match="データ行がありません"):
+        etl.build_database(d, tmp_path / "x.duckdb")
+
+
+# --- シグナル検出 -----------------------------------------------------------------
+def test_compute_signal_expected_values(con):
+    res = etl.compute_signal(con, "薬A", "事象E", "被疑薬")
+    assert (res.a, res.b, res.c, res.d) == (10, 10, 5, 75)
+    assert res.ror == pytest.approx(15.0)  # (10*75)/(10*5)
+    assert res.prr == pytest.approx(8.0)  # (10/20)/(5/80)
+    assert res.chi2 == pytest.approx(24.0196, abs=1e-3)
+    assert res.signal_ror and res.signal_prr
+
+
+def test_compute_signal_zero_cell_returns_none(con):
+    # 薬B は事象E と共起しない -> a=0 で統計量は None、シグナルは False
+    res = etl.compute_signal(con, "薬B", "事象E", "併用薬")
+    assert res.a == 0
+    assert res.ror is None and res.prr is None
+    assert not res.signal_ror and not res.signal_prr
+
+
+def test_screen_drug_matches_compute_signal(con):
+    # screen_drug と compute_signal は同じ母集団(v_case)で一致する
+    df = etl.screen_drug(con, "薬A", "被疑薬", top_n=10)
+    row = df.filter(df["event"] == "事象E").to_dicts()[0]
+    res = etl.compute_signal(con, "薬A", "事象E", "被疑薬")
+    assert (row["a"], row["b"], row["c"], row["d"]) == (res.a, res.b, res.c, res.d)
+    assert row["ror"] == pytest.approx(res.ror)
+    assert row["prr"] == pytest.approx(res.prr)
+
+
+def test_screen_drug_no_negative_cells(con):
+    for inv in [None, *etl.INVOLVEMENT_VALUES]:
+        df = etl.screen_drug(con, "薬A", inv, top_n=10)
+        for col in ["a", "b", "c", "d"]:
+            assert (df[col] < 0).sum() == 0, f"{col} が負 (involvement={inv})"
+
+
+def test_top_values(con):
+    assert etl.top_values(con, "drug", 5) == ["薬A", "薬B"]
+    assert etl.top_values(con, "event", 5)[0] == "事象E"
+    with pytest.raises(ValueError):
+        etl.top_values(con, "banana")

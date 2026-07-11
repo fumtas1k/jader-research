@@ -1,0 +1,28 @@
+# lint とテスト。JADER データ不要(合成データでテストする)。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v8.3.2
+        with:
+          # Dockerfile と同じバージョンに揃える
+          version: "0.11.28"
+
+      - name: Install dependencies (uv.lock どおり)
+        run: uv sync --frozen
+
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      - name: Test (pytest)
+        run: uv run pytest -v
