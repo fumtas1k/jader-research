@@ -1,0 +1,19 @@
+# --- JADER データは絶対にコミットしない(PMDA から各自取得) -----------------
+data/*
+!data/.gitignore
+
+# --- Python / uv ---
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+
+# --- marimo ---
+__marimo__/
+
+# --- Claude Code(個人ローカル設定はコミットしない) ---
+.claude/settings.local.json
+
+# --- OS ---
+.DS_Store

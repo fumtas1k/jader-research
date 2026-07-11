@@ -1,0 +1,47 @@
+# =============================================================================
+#  GHCR プリビルド(既定では無効)。
+#  有効化するには、このファイルを `devcontainer-ghcr.yml` にリネームして push。
+#  その後 .devcontainer/devcontainer.json の "build" をコメントアウトし、
+#  "image": "ghcr.io/OWNER/jader-research:latest" を有効にすると pull 運用になる。
+#
+#  arm64(Apple Silicon)と amd64 の両方をビルドするマルチアーキ設定。
+#  リポジトリを public にすれば認証なしで誰でも pull できる。
+# =============================================================================
+name: Build devcontainer -> GHCR
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".devcontainer/**"
+      - "pyproject.toml"
+      - "uv.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up QEMU (multi-arch)
+        uses: docker/setup-qemu-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push devcontainer
+        uses: devcontainers/ci@v0.3
+        with:
+          imageName: ghcr.io/${{ github.repository_owner }}/jader-research
+          imageTag: latest
+          platform: linux/amd64,linux/arm64
+          push: always

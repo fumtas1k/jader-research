@@ -1,0 +1,4 @@
+# このフォルダに JADER の ZIP / CSV / jader.duckdb を置きます。
+# 中身は git 管理しません(PMDA から各自取得してください)。
+*
+!.gitignore
