@@ -1,0 +1,71 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## リポジトリ概要
+
+PMDA の副作用データベース **JADER** を使ったファーマコビジランス研究環境。
+uv + DuckDB + marimo がコア。ドキュメント・コメント・コミットメッセージは日本語。
+
+**JADER データは絶対にコミットしない。** `data/` は gitignore 済みで、CSV/ZIP/DuckDB は
+各自が PMDA から取得する前提。テストは合成データで完結するため実データ不要。
+
+## コマンド
+
+```bash
+uv sync                      # 依存インストール(uv.lock から再現)
+uv run ruff check .          # lint(I/UP/B/SIM 有効)
+uv run pytest                # 全テスト
+uv run pytest tests/test_jader_etl.py::test_compute_signal_expected_values  # 単一テスト
+
+# ETL(JADER の ZIP または展開済みフォルダ → DuckDB)
+uv run python -m src.jader_etl --input data/xxxx.zip --db data/jader.duckdb
+
+# 解析ノートブック
+uv run marimo edit notebooks/ror_analysis.py
+```
+
+## アーキテクチャ
+
+実質1モジュール構成。`src/jader_etl.py` が ETL・統計・CLI をすべて担い、
+`notebooks/ror_analysis.py`(marimo)がその薄い UI。
+
+**データフロー:**
+cp932 の 4 CSV(DEMO/DRUG/HIST/REAC)→ pandas チャンク読み(全列 str)→
+DuckDB テーブル `demo/drug/hist/reac` → 正規化ビュー `v_case` / `v_case_drug` / `v_case_event`
+→ 2×2 分割表 → ROR(95%CI)/ PRR / Pearson χ² → シグナル判定。
+
+**守るべき不変条件(変更時はテストが落ちる):**
+
+- **2×2 の母集団は常に `v_case`(DEMO 由来の distinct 識別番号)。** DRUG/REAC にしか
+  現れない識別番号は除外する。これを崩すと `d` が負になりうる
+  (`screen_drug` の CTE が `v_case` と JOIN しているのはこのため)。
+- **統計ロジックは2系統ある:** `compute_signal`(スカラー、単一ペア)と
+  `_add_stats`(polars ベクトル化、`screen_drug` の一括スクリーニング用)。
+  式を変えるときは**両方**を揃える。一致は `test_screen_drug_matches_compute_signal` が担保。
+- **列名はハードコードしない。** JADER の列名は日本語かつ表記ゆれ(全角括弧など)があるため
+  `COLUMN_CANDIDATES` から `resolve_column`(NFKC 正規化 → 完全一致 → 部分一致)で解決し、
+  見つからなければ実列名を添えて**明示的に失敗**させる。黙ってスキップしない
+  (0 行 CSV も ValueError にするのが同じ方針)。
+- **CLI の DB 構築はアトミック。** `.building` 一時ファイルに構築してから `replace`。
+  症例は累積配布で重複しうるため、集計は必ず distinct case_id 単位。
+
+**marimo ノートブックの注意:** `notebooks/ror_analysis.py` は marimo 生成ファイル。
+セル間の依存はセル関数の引数名で決まるので、セル内で新しい名前(例: `etl`)を使うときは
+関数シグネチャにも追加すること。選択肢などの定数は `etl.INVOLVEMENT_VALUES` のように
+`src/jader_etl.py` 側を参照する(重複定義しない)。
+
+## バージョンピンの同期
+
+uv のバージョンは 2 箇所で固定しており、上げるときは両方揃える:
+`.devcontainer/Dockerfile`(`ghcr.io/astral-sh/uv:X.Y.Z`)と
+`.github/workflows/ci.yml`(`setup-uv` の `version:`)。
+
+## devcontainer の設計方針
+
+- **Node を入れない。** marimo-pair スキルは `uvx deno -A npm:skills ...` で導入する
+  (`npx` は使えない)。`gh` も未導入かつ postCreate 時点では未認証なので `gh skill` も不可。
+- Python パッケージはイメージに焼かず `postCreate.sh` の `uv sync` で入れる
+  (依存変更でイメージ再ビルド不要)。認証情報・データもイメージに焼かない。
+- `.github/workflows/devcontainer-ghcr.yml.disabled` は GHCR プリビルドへの
+  切り替え用(手順は README 参照)。
