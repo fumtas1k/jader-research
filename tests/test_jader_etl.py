@@ -21,41 +21,29 @@ def _write_cp932(path: Path, rows: list[list[str]]) -> None:
         csv.writer(f).writerows(rows)
 
 
-def make_fixture_csvs(out_dir: Path, with_report_count: bool = True) -> None:
+def make_fixture_csvs(out_dir: Path) -> None:
     """症例100件の合成データ。薬A×事象E で a=10, b=10, c=5, d=75 になるよう設計。
 
-    with_report_count=True では「報告回数」列を付け、追加報告で上書きされた
-    古い版(C001 の旧属性 / C002 の薬C / C003 の事象G)を混入させる。
-    最新報告の絞り込みが効いていれば 2x2 の期待値は変わらない。
+    実データに合わせ「報告回数」列も持たせる(解析では使わないが、余分な列があっても
+    取り込めることの確認を兼ねる)。完全重複行や DEMO 非掲載の識別番号を混入させ、
+    distinct 集計で症例単位に正規化されることを検証する。
     """
     demo = [["識別番号", "報告回数", "性別", "年齢"]]
     demo += [[c, "1", "男性", "60歳代"] for c in CASES]
-    demo.append(["C001", "2", "女性", "60歳代"])  # 追加報告(最新)。属性が更新されている
 
     drug = [["識別番号", "報告回数", "医薬品(一般名)", "医薬品(販売名)", "医薬品の関与"]]
-    for c in CASES[:20]:
-        rep = "2" if c == "C002" else "1"
-        drug.append([c, rep, "薬A", "薬Aブランド", "被疑薬"])
+    drug += [[c, "1", "薬A", "薬Aブランド", "被疑薬"] for c in CASES[:20]]
     drug += [[c, "1", "薬B", "薬Bブランド", "併用薬"] for c in CASES[20:40]]
     drug.append(["C001", "1", "薬A", "薬Aブランド", "被疑薬"])  # 完全重複(累積配布の再現)
-    drug.append(["C002", "1", "薬C", "薬Cブランド", "被疑薬"])  # 旧報告のみの薬(除外されるべき)
     drug.append(["X998", "1", "薬A", "薬Aブランド", "被疑薬"])  # DEMO に存在しない症例
 
     reac = [["識別番号", "報告回数", "有害事象", "転帰"]]
-    for c in CASES[:10]:  # 薬A使用者のうち10例
-        rep = "2" if c == "C003" else "1"
-        reac.append([c, rep, "事象E", "回復"])
+    reac += [[c, "1", "事象E", "回復"] for c in CASES[:10]]  # 薬A使用者のうち10例
     reac += [[c, "1", "事象E", "回復"] for c in CASES[40:45]]  # 非使用者5例
     reac += [[c, "1", "事象F", "回復"] for c in CASES[50:60]]
-    reac.append(["C003", "1", "事象G", "回復"])  # 旧報告のみの事象(除外されるべき)
     reac.append(["X999", "1", "事象E", "回復"])  # DEMO に存在しない症例
 
     hist = [["識別番号", "原疾患等"]] + [[c, "高血圧"] for c in CASES[:5]]
-
-    if not with_report_count:
-        demo = [row[:1] + row[2:] for row in demo]
-        drug = [row[:1] + row[2:] for row in drug]
-        reac = [row[:1] + row[2:] for row in reac]
 
     _write_cp932(out_dir / "demo202601.csv", demo)
     _write_cp932(out_dir / "drug202601.csv", drug)
@@ -112,48 +100,14 @@ def test_build_counts(con):
     assert con.execute("SELECT COUNT(DISTINCT event) FROM v_case_event").fetchone()[0] == 2
 
 
-def test_demo_latest_keeps_one_latest_row_per_case(con):
-    # v_demo_latest は症例ごとに 1 行、かつ最新の報告回数の属性を持つ
-    assert con.execute("SELECT COUNT(*) FROM v_demo_latest").fetchone()[0] == 100
-    sex = con.execute(
-        'SELECT "性別" FROM v_demo_latest WHERE "識別番号" = \'C001\''
-    ).fetchone()[0]
-    assert sex == "女性"  # 報告回数 2(最新)の属性が採用される
-
-
-def test_superseded_report_rows_excluded(con):
-    # 旧報告にしか無い薬・事象は解析ビューに現れない
-    drugs = con.execute("SELECT DISTINCT drug FROM v_case_drug ORDER BY drug").pl()
-    assert "薬C" not in drugs["drug"].to_list()
-    events = con.execute("SELECT DISTINCT event FROM v_case_event ORDER BY event").pl()
-    assert "事象G" not in events["event"].to_list()
-    # 最新報告側の行は残る
+def test_complete_duplicate_rows_collapsed(con):
+    # 完全重複行(C001 の薬A が 2 行)は distinct で 1 症例に集約される
     assert (
         con.execute(
-            "SELECT COUNT(*) FROM v_case_drug WHERE case_id = 'C002' AND drug = '薬A'"
+            "SELECT COUNT(*) FROM v_case_drug WHERE case_id = 'C001' AND drug = '薬A'"
         ).fetchone()[0]
         == 1
     )
-    assert (
-        con.execute(
-            "SELECT COUNT(*) FROM v_case_event WHERE case_id = 'C003' AND event = '事象E'"
-        ).fetchone()[0]
-        == 1
-    )
-
-
-def test_build_without_report_count_column(tmp_path):
-    # 報告回数列が無い配布版でも従来挙動で構築できる
-    d = tmp_path / "csvs"
-    d.mkdir()
-    make_fixture_csvs(d, with_report_count=False)
-    db = tmp_path / "jader.duckdb"
-    etl.build_database(d, db)
-    with etl.connect(db) as c:
-        assert c.execute("SELECT COUNT(*) FROM v_case").fetchone()[0] == 100
-        assert c.execute("SELECT COUNT(*) FROM v_demo_latest").fetchone()[0] == 100
-        res = etl.compute_signal(c, "薬A", "事象E", "被疑薬")
-        assert res.a == 10
 
 
 def test_build_from_folder(tmp_path, fixture_dir):

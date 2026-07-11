@@ -8,11 +8,17 @@
 設計方針:
   - JADER の列名は日本語かつ全角括弧などの表記ゆれがあるため、列名はハードコードせず
     候補リストから解決する。見つからなければ実際の列一覧を添えて明示的に失敗させる。
-  - 症例の重複は「distinct 識別番号」で処理する。JADER の配布ファイルは累積で、
-    同一症例が複数レコードを持ちうるため、2x2 は症例単位(distinct case_id)で数える。
-  - 同一識別番号は追加報告(報告回数)で複数の版を持ちうる。各テーブルで
-    「識別番号ごとに最新(最大)の報告回数の行」だけを解析ビューに流す。
-    報告回数列が無い配布版では絞り込みを行わない(従来挙動にフォールバック)。
+  - 集計は症例単位(distinct 識別番号)。1 症例が複数の薬・事象レコードを持つため、
+    2x2 は行数ではなく distinct case_id で数える。
+
+重複についての注意:
+  - JADER の識別番号は配布時点で既に最新状態に集約済み(1 識別番号 = 1 症例)。
+    FAERS の CASEID/CASEVERSION のような「同一症例の複数版から最新を選ぶ」処理は
+    JADER には不要かつ不可能(主キーは識別番号のみ)。「報告回数」列は版番号ではなく
+    症例ごとの通算報告回数という属性値なので、重複排除には使えない。
+  - 一方、PMDA の readme が明記するとおり「同一の症例が複数の報告者から別々に報告され、
+    別々の識別番号で重複掲載される」ことがある。これは識別番号では消せず名寄せが必要で、
+    文献上も困難とされる。本ツールはこの報告者違いの重複を除去しない(既知の限界)。
 """
 
 from __future__ import annotations
@@ -42,7 +48,6 @@ TABLE_PATTERNS = {
 # --- 役割ごとの列名候補(正規化して照合する) ---------------------------------
 COLUMN_CANDIDATES = {
     "case_id": ["識別番号"],
-    "report_count": ["報告回数"],  # 任意列: 無い配布版では最新報告の絞り込みをスキップ
     "drug_generic": ["医薬品(一般名)", "一般名"],
     "drug_brand": ["医薬品(販売名)", "販売名"],
     "involvement": ["医薬品の関与"],
@@ -164,20 +169,6 @@ def _load_table(con: duckdb.DuckDBPyConnection, role: str, paths: list[Path]) ->
     return columns
 
 
-def _qualify_latest(case_col: str, report_col: str | None) -> str:
-    """同一識別番号に複数の報告回数が併存する場合、最新(最大)の行だけ残す QUALIFY 句。
-
-    報告回数列が無ければ空文字(絞り込みなし)。数値化できない報告回数は NULL 扱いで、
-    その症例の全行が NULL なら IS NOT DISTINCT FROM により全行残る(従来挙動に退化)。
-    """
-    if report_col is None:
-        return ""
-    return (
-        f'QUALIFY TRY_CAST("{report_col}" AS BIGINT) IS NOT DISTINCT FROM '
-        f'MAX(TRY_CAST("{report_col}" AS BIGINT)) OVER (PARTITION BY "{case_col}")'
-    )
-
-
 # --- DuckDB 構築 ---------------------------------------------------------------
 def build_database(input_paths: Path | str | list[Path | str], db_path: Path) -> None:
     """ZIP / CSV フォルダ(複数可)から DuckDB を構築する。"""
@@ -206,32 +197,13 @@ def _build_database(con: duckdb.DuckDBPyConnection, input_paths: list[Path]) -> 
     involvement = _require(drug_cols, "involvement")
     reaction = _require(reac_cols, "reaction")
 
-    # 報告回数(任意列)。同一識別番号の追加報告は最新版だけを解析対象にする
-    rep_demo = resolve_column(demo_cols, COLUMN_CANDIDATES["report_count"])
-    rep_drug = resolve_column(drug_cols, COLUMN_CANDIDATES["report_count"])
-    rep_reac = resolve_column(reac_cols, COLUMN_CANDIDATES["report_count"])
-    for role, rep in [("demo", rep_demo), ("drug", rep_drug), ("reac", rep_reac)]:
-        if rep is None:
-            print(f"  注意: {role} に報告回数列が無いため最新報告の絞り込みをスキップ")
-
-    # v_demo_latest: 識別番号ごとに最新の報告回数の 1 行(属性解析用に全列を保持)。
-    # 報告回数が無い/数値化できない場合は任意の 1 行になる(同一 case の重複は排除)。
-    demo_order = (
-        f'ORDER BY TRY_CAST("{rep_demo}" AS BIGINT) DESC NULLS LAST' if rep_demo else ""
-    )
-    con.execute(f'''
-        CREATE OR REPLACE VIEW v_demo_latest AS
-        SELECT * FROM demo
-        WHERE "{case_col_demo}" IS NOT NULL AND "{case_col_demo}" <> ''
-        QUALIFY row_number() OVER (PARTITION BY "{case_col_demo}" {demo_order}) = 1;
-    ''')
-
     # 正規化ビュー: 症例単位(distinct)で数えられる形に。
-    # drug/reac は「識別番号ごとの最新報告回数の行」だけを入力にする
-    # (1 症例に複数の薬・事象は正当なので、行数ではなく報告回数で絞る)
+    # 識別番号は配布時点で既に最新状態に集約済みなので、追加の版選択はしない
+    # (詳細と既知の限界はモジュール docstring の「重複についての注意」を参照)。
     con.execute(f'''
         CREATE OR REPLACE VIEW v_case AS
-        SELECT DISTINCT "{case_col_demo}" AS case_id FROM v_demo_latest;
+        SELECT DISTINCT "{case_col_demo}" AS case_id FROM demo
+        WHERE "{case_col_demo}" IS NOT NULL AND "{case_col_demo}" <> '';
     ''')
     con.execute(f'''
         CREATE OR REPLACE VIEW v_case_drug AS
@@ -239,33 +211,21 @@ def _build_database(con: duckdb.DuckDBPyConnection, input_paths: list[Path]) -> 
             "{case_col_drug}"  AS case_id,
             "{drug_generic}"   AS drug,
             "{involvement}"    AS involvement
-        FROM (
-            SELECT * FROM drug
-            WHERE "{case_col_drug}" IS NOT NULL AND "{case_col_drug}" <> ''
-            {_qualify_latest(case_col_drug, rep_drug)}
-        )
-        WHERE "{drug_generic}" IS NOT NULL AND "{drug_generic}" <> '';
+        FROM drug
+        WHERE "{case_col_drug}" IS NOT NULL AND "{case_col_drug}" <> ''
+          AND "{drug_generic}"  IS NOT NULL AND "{drug_generic}"  <> '';
     ''')
     con.execute(f'''
         CREATE OR REPLACE VIEW v_case_event AS
         SELECT DISTINCT
             "{case_col_reac}" AS case_id,
             "{reaction}"      AS event
-        FROM (
-            SELECT * FROM reac
-            WHERE "{case_col_reac}" IS NOT NULL AND "{case_col_reac}" <> ''
-            {_qualify_latest(case_col_reac, rep_reac)}
-        )
-        WHERE "{reaction}" IS NOT NULL AND "{reaction}" <> '';
+        FROM reac
+        WHERE "{case_col_reac}" IS NOT NULL AND "{case_col_reac}" <> ''
+          AND "{reaction}"      IS NOT NULL AND "{reaction}"      <> '';
     ''')
 
-    n_demo_valid = con.execute(
-        f"SELECT COUNT(*) FROM demo "
-        f"WHERE \"{case_col_demo}\" IS NOT NULL AND \"{case_col_demo}\" <> ''"
-    ).fetchone()[0]
     n_case = con.execute("SELECT COUNT(*) FROM v_case").fetchone()[0]
-    if n_demo_valid > n_case:
-        print(f"  DEMO 重複報告の集約: {n_demo_valid - n_case:,} 行(最新の報告回数を採用)")
     n_drug = con.execute("SELECT COUNT(DISTINCT drug) FROM v_case_drug").fetchone()[0]
     n_event = con.execute("SELECT COUNT(DISTINCT event) FROM v_case_event").fetchone()[0]
     print(f"  症例(distinct case_id): {n_case:,}")

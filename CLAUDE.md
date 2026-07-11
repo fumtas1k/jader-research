@@ -35,8 +35,8 @@ uv run marimo edit notebooks/ror_analysis.py
 
 **データフロー:**
 cp932 の 4 CSV(DEMO/DRUG/HIST/REAC)→ pandas チャンク読み(全列 str)→
-DuckDB テーブル `demo/drug/hist/reac` → 正規化ビュー `v_demo_latest` / `v_case` /
-`v_case_drug` / `v_case_event` → 2×2 分割表 → ROR(95%CI)/ PRR / Pearson χ² → シグナル判定。
+DuckDB テーブル `demo/drug/hist/reac` → 正規化ビュー `v_case` / `v_case_drug` /
+`v_case_event` → 2×2 分割表 → ROR(95%CI)/ PRR / Pearson χ² → シグナル判定。
 
 **守るべき不変条件(変更時はテストが落ちる):**
 
@@ -50,11 +50,11 @@ DuckDB テーブル `demo/drug/hist/reac` → 正規化ビュー `v_demo_latest`
   `COLUMN_CANDIDATES` から `resolve_column`(NFKC 正規化 → 完全一致 → 部分一致)で解決し、
   見つからなければ実列名を添えて**明示的に失敗**させる。黙ってスキップしない
   (0 行 CSV も ValueError にするのが同じ方針)。
-- **追加報告は最新版のみ解析対象。** 同一識別番号は追加報告(報告回数)で複数の版を持つ。
-  各テーブルで「識別番号ごとに最大の報告回数の行」だけを解析ビューに流す(`_qualify_latest`)。
-  報告回数列は任意扱いで、無い配布版では絞り込みなしにフォールバック。
-  DEMO 属性(性別・年齢など)を使うときは生の `demo` ではなく `v_demo_latest`(症例ごと
-  最新 1 行)を参照すること。
+- **重複処理に「報告回数」を使わない。** JADER の識別番号は配布時点で最新に集約済み
+  (1 識別番号 = 1 症例)。FAERS の CASEID/最新版採用に相当する処理は JADER には不要かつ不可能。
+  「報告回数」は版番号ではなく通算報告回数という属性値。過去に最新版フィルタを実装したが
+  前提が誤りだったため撤去済み(モジュール docstring の「重複についての注意」に経緯あり)。
+  なお報告者違いの別識別番号による重複は未対応(名寄せが必要な既知の限界)。
 - **CLI の DB 構築はアトミック。** `.building` 一時ファイルに構築してから `replace`。
   症例は累積配布で重複しうるため、集計は必ず distinct case_id 単位。
 
