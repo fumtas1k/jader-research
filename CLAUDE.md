@@ -75,5 +75,9 @@ uv のバージョンは 2 箇所で固定しており、上げるときは両�
   (`npx` は使えない)。`gh` も未導入かつ postCreate 時点では未認証なので `gh skill` も不可。
 - Python パッケージはイメージに焼かず `postCreate.sh` の `uv sync` で入れる
   (依存変更でイメージ再ビルド不要)。認証情報・データもイメージに焼かない。
+- **`.venv` は名前付き volume に隔離する**(`devcontainer.json` の `mounts`)。リポジトリは
+  bind mount なので、これが無いとコンテナ(Linux)の venv がホスト(macOS)の `.venv` を
+  上書きして両 OS 非互換になる。volume は初回 root 所有なので postCreate で vscode に chown。
+  この mount を外してはいけない。
 - `.github/workflows/devcontainer-ghcr.yml.disabled` は GHCR プリビルドへの
   切り替え用(手順は README 参照)。

@@ -4,6 +4,12 @@
 set -uo pipefail
 
 echo "==> [1/3] uv sync (Python 環境を pyproject.toml / uv.lock から再現)"
+# .venv は名前付き volume(devcontainer.json 参照)。初回は root 所有で作られるため、
+# uv が書き込めるよう vscode に所有権を移す(2 回目以降は書込可なので何もしない)。
+if [ -d .venv ] && [ ! -w .venv ]; then
+  echo "    .venv volume の所有権を vscode に設定"
+  sudo chown "$(id -u):$(id -g)" .venv
+fi
 uv sync
 
 # --- Claude Code (ネイティブインストーラ / Node 不要) ----------------------

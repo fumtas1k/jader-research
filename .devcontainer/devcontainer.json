@@ -17,6 +17,14 @@
     "2718": { "label": "marimo", "onAutoForward": "notify" }
   },
 
+  // .venv は名前付き volume に隔離する。リポジトリは bind mount のため、
+  // これが無いとコンテナ(Linux)の uv sync がホスト(macOS)の .venv を
+  // 上書きし、両 OS でバイナリ非互換の壊れた venv になる。この volume で
+  // コンテナ専用の .venv を持たせ、パスは従来どおり(VS Code 自動検出も有効)。
+  "mounts": [
+    "source=jader-research-venv,target=${containerWorkspaceFolder}/.venv,type=volume"
+  ],
+
   // UV_LINK_MODE=copy は Dockerfile の ENV で設定済み(ここでは重複させない)
 
   // Claude Code / marimo-pair / uv sync はここで実行(認証は各自が初回起動時に)
