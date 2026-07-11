@@ -23,7 +23,7 @@ import sys
 import tempfile
 import unicodedata
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -98,16 +98,23 @@ def _prepared_input(input_path: Path):
         raise FileNotFoundError(f"ZIP でもフォルダでもありません: {input_path}")
 
 
-def _collect_csvs(search_dir: Path) -> dict[str, Path]:
-    """CSV フォルダから {role: csv_path} を解決する。"""
-    csvs = list(search_dir.rglob("*.csv")) + list(search_dir.rglob("*.CSV"))
-    resolved: dict[str, Path] = {}
+def _collect_csvs(search_dirs: list[Path]) -> dict[str, list[Path]]:
+    """CSV フォルダ群から {role: [csv_path, ...]} を解決する。
+
+    JADER は demoCCYYMM-n のように 1 テーブルが複数ファイルに分割配布されることが
+    あるため、テーブルごとに一致した全ファイルを返す(後で連結して取り込む)。
+    """
+    csvs: list[Path] = []
+    for d in search_dirs:
+        csvs += list(d.rglob("*.csv")) + list(d.rglob("*.CSV"))
+    resolved: dict[str, list[Path]] = {}
     for role, patterns in TABLE_PATTERNS.items():
-        for csv in csvs:
-            name = csv.name.lower()
-            if any(p in name for p in patterns):
-                resolved[role] = csv
-                break
+        matched = sorted(
+            (c for c in csvs if any(p in c.name.lower() for p in patterns)),
+            key=lambda c: c.name,
+        )
+        if matched:
+            resolved[role] = matched
     missing = set(TABLE_PATTERNS) - set(resolved)
     if missing:
         raise FileNotFoundError(
@@ -121,30 +128,39 @@ def _collect_csvs(search_dir: Path) -> dict[str, Path]:
 CHUNK_ROWS = 200_000
 
 
-def _load_table(con: duckdb.DuckDBPyConnection, role: str, path: Path) -> list[str]:
-    """cp932 の CSV をチャンク読みして DuckDB テーブルへ。実列名リストを返す。
+def _load_table(con: duckdb.DuckDBPyConnection, role: str, paths: list[Path]) -> list[str]:
+    """cp932 の CSV(分割配布なら複数)をチャンク読みして 1 つの DuckDB テーブルへ連結。
 
-    全列を文字列として取り込む(型推論の事故を防ぐ)。
+    全列を文字列として取り込む(型推論の事故を防ぐ)。実列名リストを返す。
+    分割ファイル間で列が一致しない場合は明示的に失敗させる。
     """
     columns: list[str] | None = None
     total = 0
-    reader = pd.read_csv(
-        path, encoding="cp932", dtype=str, keep_default_na=False, chunksize=CHUNK_ROWS
-    )
-    for chunk in reader:
-        chunk.columns = [str(c).strip() for c in chunk.columns]
-        con.register("_src_chunk", chunk)
-        if columns is None:
-            columns = list(chunk.columns)
-            con.execute(f"CREATE OR REPLACE TABLE {role} AS SELECT * FROM _src_chunk")
-        else:
-            con.execute(f"INSERT INTO {role} SELECT * FROM _src_chunk")
-        total += len(chunk)
-        con.unregister("_src_chunk")
+    for path in paths:
+        file_rows = 0
+        reader = pd.read_csv(
+            path, encoding="cp932", dtype=str, keep_default_na=False, chunksize=CHUNK_ROWS
+        )
+        for chunk in reader:
+            chunk.columns = [str(c).strip() for c in chunk.columns]
+            con.register("_src_chunk", chunk)
+            if columns is None:
+                columns = list(chunk.columns)
+                con.execute(f"CREATE OR REPLACE TABLE {role} AS SELECT * FROM _src_chunk")
+            else:
+                if list(chunk.columns) != columns:
+                    raise ValueError(
+                        f"分割ファイル間で列が一致しません({role}: {path.name})。\n"
+                        f"期待: {columns}\n実際: {list(chunk.columns)}"
+                    )
+                con.execute(f"INSERT INTO {role} SELECT * FROM _src_chunk")
+            file_rows += len(chunk)
+            con.unregister("_src_chunk")
+        total += file_rows
+        print(f"  読み込み: {role:5s} <- {path.name} ({file_rows:,} 行)")
     # 0 行の取り込みは黙って通すと「症例 0 件の DB」ができてしまうため明示的に失敗させる
     if columns is None or total == 0:
-        raise ValueError(f"CSV にデータ行がありません: {path}")
-    print(f"  読み込み: {role:5s} <- {path.name} ({total:,} 行)")
+        raise ValueError(f"CSV にデータ行がありません: {[p.name for p in paths]}")
     return columns
 
 
@@ -163,15 +179,20 @@ def _qualify_latest(case_col: str, report_col: str | None) -> str:
 
 
 # --- DuckDB 構築 ---------------------------------------------------------------
-def build_database(input_path: Path, db_path: Path) -> None:
+def build_database(input_paths: Path | str | list[Path | str], db_path: Path) -> None:
+    """ZIP / CSV フォルダ(複数可)から DuckDB を構築する。"""
+    if isinstance(input_paths, (str, Path)):
+        input_paths = [input_paths]
+    paths = [Path(p) for p in input_paths]
     with duckdb.connect(str(db_path)) as con:
-        _build_database(con, input_path)
+        _build_database(con, paths)
 
 
-def _build_database(con: duckdb.DuckDBPyConnection, input_path: Path) -> None:
-    with _prepared_input(input_path) as search_dir:
-        csvs = _collect_csvs(search_dir)
-        table_columns = {role: _load_table(con, role, csv) for role, csv in csvs.items()}
+def _build_database(con: duckdb.DuckDBPyConnection, input_paths: list[Path]) -> None:
+    with ExitStack() as stack:
+        search_dirs = [stack.enter_context(_prepared_input(p)) for p in input_paths]
+        csvs = _collect_csvs(search_dirs)
+        table_columns = {role: _load_table(con, role, files) for role, files in csvs.items()}
 
     # 列名解決
     demo_cols = table_columns["demo"]
@@ -498,11 +519,14 @@ def screen_drug(
 # --- CLI -----------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="JADER を DuckDB に構築する")
-    p.add_argument("--input", required=True, help="JADER の ZIP か CSV フォルダ")
+    p.add_argument(
+        "--input", required=True, nargs="+",
+        help="JADER の ZIP か CSV フォルダ(複数指定可。分割配布はまとめて渡す)",
+    )
     p.add_argument("--db", default="data/jader.duckdb", help="出力 DuckDB パス")
     args = p.parse_args(argv)
 
-    input_path = Path(args.input)
+    input_paths = [Path(x) for x in args.input]
     db_path = Path(args.db)
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -511,9 +535,9 @@ def main(argv: list[str] | None = None) -> int:
     tmp_db = db_path.with_name(db_path.name + ".building")
     tmp_db.unlink(missing_ok=True)
 
-    print(f"JADER 構築: {input_path} -> {db_path}")
+    print(f"JADER 構築: {[str(x) for x in input_paths]} -> {db_path}")
     try:
-        build_database(input_path, tmp_db)
+        build_database(input_paths, tmp_db)
     except BaseException:
         tmp_db.unlink(missing_ok=True)
         raise

@@ -34,14 +34,22 @@ devcontainer up --workspace-folder .
 
 ### 2. JADER を取得して DuckDB を構築
 
-PMDA の JADER ページから CSV(ZIP)をダウンロードし `data/` に置いてから:
+ダウンロードは手動です(PMDA のページは利用規約への同意と画像認証を経る設計のため、
+自動化スクリプトは意図的に用意していません):
+
+1. [PMDA「データセットのダウンロードページ」で提供する情報について](https://www.pmda.go.jp/safety/info-services/drugs/adr-info/suspected-adr/0004.html)
+   で利用規約・注意事項を確認し、「yes」でダウンロードページへ
+2. 画像認証を入力して CSV(ZIP)を取得し、`data/` に置く
+   (ファイルは `demoCCYYMM-n` のようにテーブルごと・分割で配布されます)
 
 ```bash
-# ZIP でも展開済みフォルダでも可
+# ZIP でも展開済みフォルダでも可。複数に分かれていればまとめて渡す
 uv run python -m src.jader_etl --input data/xxxx.zip --db data/jader.duckdb
+uv run python -m src.jader_etl --input data/a.zip data/b.zip --db data/jader.duckdb
 ```
 
-DEMO/DRUG/HIST/REAC を cp932→UTF-8 で取り込み、症例単位の正規化ビューを作成します。
+DEMO/DRUG/HIST/REAC を cp932→UTF-8 で取り込み(分割ファイルは自動連結)、
+症例単位の正規化ビューを作成します。
 
 ### 3. marimo で解析
 

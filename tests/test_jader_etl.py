@@ -164,6 +164,51 @@ def test_build_from_folder(tmp_path, fixture_dir):
         assert c.execute("SELECT COUNT(*) FROM v_case").fetchone()[0] == 100
 
 
+def test_split_files_are_concatenated(tmp_path, fixture_dir):
+    # 1 テーブルが複数 CSV に分割された配布形式(drugCCYYMM-n)でも全行が取り込まれる
+    d = tmp_path / "csvs"
+    d.mkdir()
+    for p in fixture_dir.glob("*.csv"):
+        if not p.name.startswith("drug"):
+            (d / p.name).write_bytes(p.read_bytes())
+    with open(fixture_dir / "drug202601.csv", encoding="cp932", newline="") as f:
+        rows = list(csv.reader(f))
+    header, body = rows[0], rows[1:]
+    _write_cp932(d / "drug202601-1.csv", [header] + body[:10])
+    _write_cp932(d / "drug202601-2.csv", [header] + body[10:])
+
+    db = tmp_path / "jader.duckdb"
+    etl.build_database(d, db)
+    with etl.connect(db) as c:
+        res = etl.compute_signal(c, "薬A", "事象E", "被疑薬")
+        assert (res.a, res.b, res.c, res.d) == (10, 10, 5, 75)
+
+
+def test_split_files_column_mismatch_raises(tmp_path, fixture_dir):
+    d = tmp_path / "csvs"
+    d.mkdir()
+    for p in fixture_dir.glob("*.csv"):
+        (d / p.name).write_bytes(p.read_bytes())
+    _write_cp932(d / "drug202601-2.csv", [["識別番号", "変な列"], ["C001", "x"]])
+    with pytest.raises(ValueError, match="列が一致しません"):
+        etl.build_database(d, tmp_path / "x.duckdb")
+
+
+def test_multiple_zip_inputs(tmp_path, fixture_dir):
+    # テーブルごとに ZIP が分かれた配布でも複数指定で構築できる
+    z1, z2 = tmp_path / "jader1.zip", tmp_path / "jader2.zip"
+    with zipfile.ZipFile(z1, "w") as zf:
+        zf.write(fixture_dir / "demo202601.csv", "demo202601.csv")
+        zf.write(fixture_dir / "drug202601.csv", "drug202601.csv")
+    with zipfile.ZipFile(z2, "w") as zf:
+        zf.write(fixture_dir / "reac202601.csv", "reac202601.csv")
+        zf.write(fixture_dir / "hist202601.csv", "hist202601.csv")
+    db = tmp_path / "jader.duckdb"
+    etl.build_database([z1, z2], db)
+    with etl.connect(db) as c:
+        assert c.execute("SELECT COUNT(*) FROM v_case").fetchone()[0] == 100
+
+
 def test_missing_table_raises(tmp_path):
     d = tmp_path / "csvs"
     d.mkdir()
