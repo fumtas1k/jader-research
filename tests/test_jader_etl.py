@@ -9,6 +9,7 @@ import csv
 import zipfile
 from pathlib import Path
 
+import polars as pl
 import pytest
 
 from src import jader_etl as etl
@@ -510,3 +511,91 @@ def test_demo_duplicate_case_rows_are_order_independent(tmp_path):
         assert (grp_a["D001"] == grp_a["D002"]) == (grp_b["D001"] == grp_b["D002"])
         # 決定的選択では新版(女性)が採られ、D001 は D002 と別グループ
         assert grp_a["D001"] != grp_a["D002"]
+
+
+def test_normalize_scalar_matches_expr():
+    """スカラー _normalize と polars 式 _normalize_value_expr が一致すること。
+
+    dedup キーの束ね方(polars 式)と照合クエリの正規化(スカラー)が食い違うと
+    F2 が再燃する。両実装の一致を明示的に固定する。
+    """
+    samples = ["薬A", "薬Ａ", "薬 A", "ＡＢＣ", "ｱ", "ﾊﾞ", "  x  ", "（）", "薬\tA", "ｶﾌﾟｾﾙ"]
+    got_expr = (
+        pl.DataFrame({"v": samples})
+        .with_columns(etl._normalize_value_expr("v"))["v"]
+        .to_list()
+    )
+    got_scalar = [etl._normalize(s) for s in samples]
+    assert got_expr == got_scalar
+
+
+def make_variant_fixture_csvs(out_dir: Path) -> None:
+    """全角/半角の表記ゆれで統合される症例を含む合成データ(F2 用)。
+
+    D001(半角「薬A」)と D002(全角「薬Ａ」)は正規化キーが一致して統合され、
+    体重ありの D002 が代表に選ばれる。dedup=True の 2×2 が D002 の被疑薬を
+    生値「薬Ａ」でなく正規化「薬A」で照合しないと、代表が母集団から脱落する。
+    """
+    demo = [["識別番号", "報告回数", "性別", "年齢", "体重", "報告年度・四半期"]]
+    demo += [
+        ["D001", "1", "男性", "60歳代", "", "2020・第一"],
+        ["D002", "1", "男性", "60歳代", "60kg", "2020・第一"],  # 体重あり→代表
+        ["D010", "1", "女性", "40歳代", "", "2020・第一"],
+        ["D011", "1", "女性", "40歳代", "", "2020・第一"],
+    ]
+    drug = [["識別番号", "報告回数", "医薬品(一般名)", "医薬品(販売名)", "医薬品の関与"]]
+    drug += [
+        ["D001", "1", "薬A", "薬A錠", "被疑薬"],  # 半角
+        ["D002", "1", "薬Ａ", "薬Ａ錠", "被疑薬"],  # 全角(正規化で 薬A に一致)
+        ["D010", "1", "薬B", "薬B錠", "被疑薬"],
+        ["D011", "1", "薬B", "薬B錠", "被疑薬"],
+    ]
+    reac = [["識別番号", "報告回数", "有害事象", "転帰", "有害事象の発現日"]]
+    reac += [
+        ["D001", "1", "事象X", "回復", "20200101"],
+        ["D002", "1", "事象X", "回復", "20200101"],
+        ["D010", "1", "事象Y", "回復", "20200202"],
+        ["D011", "1", "事象Y", "回復", "20200202"],
+    ]
+    hist = [["識別番号", "原疾患等"], ["D001", "高血圧"]]
+    _write_cp932(out_dir / "demo202601.csv", demo)
+    _write_cp932(out_dir / "drug202601.csv", drug)
+    _write_cp932(out_dir / "reac202601.csv", reac)
+    _write_cp932(out_dir / "hist202601.csv", hist)
+
+
+@pytest.fixture(scope="module")
+def variant_con(tmp_path_factory):
+    d = tmp_path_factory.mktemp("variant_csvs")
+    make_variant_fixture_csvs(d)
+    db = tmp_path_factory.mktemp("variant_db") / "jader.duckdb"
+    etl.build_database(d, db)
+    con = etl.connect(db)
+    yield con
+    con.close()
+
+
+def test_dedup_normalized_matching_no_case_dropout(variant_con):
+    """F2: 表記ゆれで統合された代表症例が dedup=True の 2×2 から脱落しない。"""
+    # D001(半角)と D002(全角)は統合され、代表は D002(全角の生値を持つ)。
+    assert _group_of(variant_con, "D001") == _group_of(variant_con, "D002")
+    reps = {r[0] for r in variant_con.execute("SELECT case_id FROM v_case_dedup").fetchall()}
+    assert "D002" in reps and "D001" not in reps
+
+    # 半角「薬A」で照会しても、正規化照合により全角生値の代表 D002 が数えられる。
+    res = etl.compute_signal(
+        variant_con, "薬A", "事象X", involvement="被疑薬", min_cases=1, dedup=True
+    )
+    assert res.a == 1  # 修正前は生値照合で D002 が外れ a=0 になる
+
+    # screen_drug(ベクトル化系統)でも同じく脱落しない
+    sdf = etl.screen_drug(variant_con, "薬A", involvement="被疑薬", min_cases=1, dedup=True)
+    row = sdf.filter(pl.col("event") == "事象X")
+    assert row.height == 1 and row["a"][0] == 1
+
+
+def test_top_values_dedup_returns_normalized_names(variant_con):
+    """top_values(dedup=True) は正規化名を返す(全角生値を露出しない)。"""
+    drugs = etl.top_values(variant_con, "drug", dedup=True)
+    assert "薬A" in drugs  # 正規化名
+    assert "薬Ａ" not in drugs  # 全角生値は出さない

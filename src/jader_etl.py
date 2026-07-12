@@ -64,8 +64,22 @@ COLUMN_CANDIDATES = {
 
 
 def _normalize(s: str) -> str:
-    """全角/半角・空白を吸収した比較用キー。全角括弧（）→ () なども統一。"""
+    """全角/半角・空白を吸収した比較用キー。全角括弧（）→ () なども統一。
+
+    重複グループ判定・正規化マッチングの単一の正規化ロジック(スカラー版)。
+    polars 版 `_normalize_value_expr` と必ず一致させること
+    (`test_normalize_scalar_matches_expr` が担保)。
+    """
     return unicodedata.normalize("NFKC", str(s)).replace(" ", "").strip()
+
+
+def _normalize_value_expr(col: str) -> pl.Expr:
+    """`_normalize` の polars 式版。列 `col` を同一ロジックで正規化する。
+
+    dedup キー構築(drug_set/pt_set)と正規化マッチングテーブル構築の両方で使い、
+    「キー側の正規化」と「照合側の正規化」を byte 一致させる(F2 対策の要)。
+    """
+    return pl.col(col).str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars()
 
 
 def normalize_onset(value: str | None) -> str | None:
@@ -259,7 +273,39 @@ def _build_database(con: duckdb.DuckDBPyConnection, input_paths: list[Path]) -> 
     print(f"  医薬品(一般名, distinct): {n_drug:,}")
     print(f"  有害事象(distinct):       {n_event:,}")
 
+    _build_norm_views(con)
     _build_dedup(con, demo_cols, drug_cols, reac_cols)
+
+
+def _build_norm_views(con: duckdb.DuckDBPyConnection) -> None:
+    """正規化マッチング用ビュー v_case_drug_norm / v_case_event_norm を作る。
+
+    dedup=True の 2×2 照合専用。dedup キーは薬剤名/PT を NFKC 正規化して束ねるため、
+    照合側も同じ正規化名で突合しないと、統合された代表症例が生値照合から脱落する
+    (F2)。DuckDB は NFKC を持たないので polars で正規化して materialize する。
+    既定(dedup=False)は v_case_drug / v_case_event(生値)のままで不変。
+    """
+    drug_norm = (
+        con.execute("SELECT case_id, drug, involvement FROM v_case_drug")
+        .pl()
+        .with_columns(_normalize_value_expr("drug"))
+        .unique()
+    )
+    con.register("_drug_norm_df", drug_norm)
+    con.execute("CREATE OR REPLACE TABLE case_drug_norm AS SELECT * FROM _drug_norm_df")
+    con.unregister("_drug_norm_df")
+    con.execute("CREATE OR REPLACE VIEW v_case_drug_norm AS SELECT * FROM case_drug_norm")
+
+    event_norm = (
+        con.execute("SELECT case_id, event FROM v_case_event")
+        .pl()
+        .with_columns(_normalize_value_expr("event"))
+        .unique()
+    )
+    con.register("_event_norm_df", event_norm)
+    con.execute("CREATE OR REPLACE TABLE case_event_norm AS SELECT * FROM _event_norm_df")
+    con.unregister("_event_norm_df")
+    con.execute("CREATE OR REPLACE VIEW v_case_event_norm AS SELECT * FROM case_event_norm")
 
 
 def _build_dedup(
@@ -315,9 +361,7 @@ def _build_dedup(
     # 集合内側の区切りは ␞(U+241E)。外側のキー連結(␟, U+241F)と別文字にすることで、
     # 薬剤名/PT に "|" 等が混じっても集合境界とフィールド境界が衝突しないようにする。
     drug_set = (
-        drug_pairs.with_columns(
-            pl.col("v").str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars()
-        )
+        drug_pairs.with_columns(_normalize_value_expr("v"))
         .group_by("case_id")
         .agg(pl.col("v").unique().sort().str.join("␞").alias("drug_set"))
     )
@@ -329,9 +373,7 @@ def _build_dedup(
         f'AND "{case_reac}" IS NOT NULL AND "{case_reac}" <> \'\''
     ).pl()
     pt_set = (
-        pt_rows.with_columns(
-            pl.col("v").str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars()
-        )
+        pt_rows.with_columns(_normalize_value_expr("v"))
         .group_by("case_id")
         .agg(pl.col("v").unique().sort().str.join("␞").alias("pt_set"))
     )
@@ -504,7 +546,14 @@ def _two_by_two(
     event: str,
     involvement: str | None,
     population: str = "v_case",
+    dedup: bool = False,
 ) -> tuple[int, int, int, int]:
+    # dedup 母集団では正規化名で照合(dedup キーの束ね方と揃える。F2 対策)。
+    drug_tbl = "v_case_drug_norm" if dedup else "v_case_drug"
+    event_tbl = "v_case_event_norm" if dedup else "v_case_event"
+    if dedup:
+        drug, event = _normalize(drug), _normalize(event)
+
     inv_clause = ""
     params: list = [drug]
     if involvement:
@@ -516,10 +565,10 @@ def _two_by_two(
             SELECT
                 c.case_id,
                 c.case_id IN (
-                    SELECT case_id FROM v_case_drug WHERE drug = ? {inv_clause}
+                    SELECT case_id FROM {drug_tbl} WHERE drug = ? {inv_clause}
                 ) AS has_drug,
                 c.case_id IN (
-                    SELECT case_id FROM v_case_event WHERE event = ?
+                    SELECT case_id FROM {event_tbl} WHERE event = ?
                 ) AS has_event
             FROM {population} c
         )
@@ -555,7 +604,7 @@ def compute_signal(
     involvement='被疑薬' のときのみ使用でき、それ以外は ValueError。
     """
     population = _population(dedup, involvement)
-    a, b, c, d = _two_by_two(con, drug, event, involvement, population)
+    a, b, c, d = _two_by_two(con, drug, event, involvement, population, dedup=dedup)
 
     ror = ror_low = ror_high = prr = chi2 = None
     if a > 0 and b > 0 and c > 0 and d > 0:
@@ -606,18 +655,22 @@ def top_values(
     """頻度上位の医薬品(一般名)または有害事象。dedup=True は代表症例のみで集計。
 
     ランキング用途のため compute_signal/screen_drug のような被疑薬限定ガードは掛けない
-    (全関与を対象にする)。dedup=True では母集団が v_case_dedup に切り替わるだけで、
+    (全関与を対象にする)。dedup=True では母集団が v_case_dedup に切り替わり、
+    値も正規化名(v_case_drug_norm / v_case_event_norm)で集計する。これにより
+    返る名前をそのまま compute_signal(dedup=True) に渡すと照合が揃う(F2 対策)。
     非 dedup 側の v_case JOIN は挟まない(頻度順位に DEMO 非掲載除外は影響しないため)。
     """
     pop_join = "JOIN v_case_dedup USING (case_id)" if dedup else ""
     if target == "drug":
+        src = "v_case_drug_norm" if dedup else "v_case_drug"
         sql = f"""
-            SELECT drug AS name FROM v_case_drug {pop_join}
+            SELECT drug AS name FROM {src} {pop_join}
             GROUP BY drug ORDER BY COUNT(DISTINCT case_id) DESC LIMIT ?
         """
     elif target == "event":
+        src = "v_case_event_norm" if dedup else "v_case_event"
         sql = f"""
-            SELECT event AS name FROM v_case_event {pop_join}
+            SELECT event AS name FROM {src} {pop_join}
             GROUP BY event ORDER BY COUNT(DISTINCT case_id) DESC LIMIT ?
         """
     else:
@@ -697,6 +750,12 @@ def screen_drug(
     involvement='被疑薬' のときのみ使用でき、それ以外は ValueError(compute_signal と同じ)。
     """
     population = _population(dedup, involvement)
+    # dedup 母集団では正規化名で照合(compute_signal / dedup キーと揃える。F2 対策)。
+    drug_tbl = "v_case_drug_norm" if dedup else "v_case_drug"
+    event_tbl = "v_case_event_norm" if dedup else "v_case_event"
+    if dedup:
+        drug = _normalize(drug)
+
     inv_clause = ""
     dcase_params: list = [drug]
     if involvement:
@@ -707,7 +766,7 @@ def screen_drug(
     drug_total = con.execute(
         f"""
         SELECT COUNT(DISTINCT cd.case_id)
-        FROM v_case_drug cd JOIN {population} USING (case_id)
+        FROM {drug_tbl} cd JOIN {population} USING (case_id)
         WHERE cd.drug = ? {inv_clause}
         """,
         dcase_params,
@@ -717,12 +776,12 @@ def screen_drug(
     sql = f"""
         WITH dcases AS (
             SELECT DISTINCT cd.case_id
-            FROM v_case_drug cd JOIN {population} USING (case_id)
+            FROM {drug_tbl} cd JOIN {population} USING (case_id)
             WHERE cd.drug = ? {inv_clause}
         ),
         ecases AS (
             SELECT DISTINCT ce.case_id, ce.event
-            FROM v_case_event ce JOIN {population} USING (case_id)
+            FROM {event_tbl} ce JOIN {population} USING (case_id)
         )
         SELECT
             e.event AS event,
