@@ -429,3 +429,34 @@ def test_normalize_onset_valid_and_invalid():
     assert etl.normalize_onset("2020-01-01") is None # 区切り入りは非対象
     assert etl.normalize_onset("") is None
     assert etl.normalize_onset(None) is None
+
+
+def test_representative_is_order_independent(tmp_path):
+    import csv as _csv
+
+    def _read(p):
+        with open(p, encoding="cp932", newline="") as f:
+            return list(_csv.reader(f))
+
+    d1 = tmp_path / "a"
+    d1.mkdir()
+    make_dedup_fixture_csvs(d1)
+    d2 = tmp_path / "b"
+    d2.mkdir()
+    make_dedup_fixture_csvs(d2)
+    # d2 の demo/drug/reac のデータ行を逆順に
+    for name in ["demo202601.csv", "drug202601.csv", "reac202601.csv"]:
+        rows = _read(d1 / name)
+        header, body = rows[0], rows[1:]
+        _write_cp932(d2 / name, [header] + list(reversed(body)))
+
+    db1 = tmp_path / "1.duckdb"
+    etl.build_database(d1, db1)
+    db2 = tmp_path / "2.duckdb"
+    etl.build_database(d2, db2)
+    with etl.connect(db1) as c1, etl.connect(db2) as c2:
+        rep1 = set(r[0] for r in c1.execute("SELECT case_id FROM v_case_dedup").fetchall())
+        rep2 = set(r[0] for r in c2.execute("SELECT case_id FROM v_case_dedup").fetchall())
+        assert rep1 == rep2
+        # D001/D002 グループの代表は非空列数の多い D002 で固定
+        assert "D002" in rep1 and "D001" not in rep1
