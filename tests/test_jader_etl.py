@@ -97,6 +97,7 @@ def make_dedup_fixture_csvs(out_dir: Path) -> None:
         drow("D040", "不明", "60歳代", "", "2020・第一"),
         drow("D041", "不明", "60歳代", "", "2020・第一"),
         drow("D050", "男性", "20歳代", "", "2020・第一"),
+        drow("D051", "男性", "20歳代", "", "2020・第一"),
     ]
     drug = [["識別番号", "報告回数", "医薬品(一般名)", "医薬品(販売名)", "医薬品の関与"]]
 
@@ -111,6 +112,7 @@ def make_dedup_fixture_csvs(out_dir: Path) -> None:
         grow("D030", "薬D", "被疑薬"), grow("D031", "薬D", "被疑薬"),
         grow("D040", "薬E", "被疑薬"), grow("D041", "薬E", "被疑薬"),
         grow("D050", "薬F", "被疑薬"),
+        grow("D051", "薬F", "被疑薬"),
         grow("X900", "薬A", "被疑薬"),  # DEMO 非掲載トラップ
     ]
     reac = [["識別番号", "報告回数", "有害事象", "転帰", "有害事象の発現日"]]
@@ -126,6 +128,7 @@ def make_dedup_fixture_csvs(out_dir: Path) -> None:
         rrow("D030", "事象H", "202003"), rrow("D031", "事象H", "202003"),
         rrow("D040", "事象I", "20200505"), rrow("D041", "事象I", "20200505"),
         rrow("D050", "事象J", "20200230"),
+        rrow("D051", "事象J", "20200230"),
         rrow("X900", "事象E", "20200101"),  # DEMO 非掲載トラップ
     ]
     hist = [["識別番号", "原疾患等"], ["D001", "高血圧"]]
@@ -352,6 +355,8 @@ def test_dedup_not_merged_cases(dedup_con):
     assert _group_of(dedup_con, "D020") != _group_of(dedup_con, "D021")  # 1日違い
     assert _group_of(dedup_con, "D030") != _group_of(dedup_con, "D031")  # 6桁
     assert _group_of(dedup_con, "D040") != _group_of(dedup_con, "D041")  # 性別不明
+    # D050/D051 は同一キーだが発現日が無効暦日(20200230)→ 統合されない
+    assert _group_of(dedup_con, "D050") != _group_of(dedup_con, "D051")
     # D050(無効暦日)は単独
     n = dedup_con.execute(
         "SELECT COUNT(*) FROM case_dupgroup WHERE dup_group_id = "
