@@ -73,10 +73,16 @@ uv のバージョンは 2 箇所で固定しており、上げるときは両�
 `.devcontainer/Dockerfile`(`ghcr.io/astral-sh/uv:X.Y.Z`)と
 `.github/workflows/ci.yml`(`setup-uv` の `version:`)。
 
+devcontainer feature のダイジェストは `.devcontainer/devcontainer-lock.json` で固定している。
+`github-cli:1` を上げるときは手で digest を書き換えず、`devcontainer upgrade --workspace-folder .`
+で lock を再生成する(手編集だと integrity と不整合になりうる)。
+
 ## devcontainer の設計方針
 
 - **Node を入れない。** marimo-pair スキルは `uvx deno -A npm:skills ...` で導入する
-  (`npx` は使えない)。`gh` も未導入かつ postCreate 時点では未認証なので `gh skill` も不可。
+  (`npx` は使えない)。`gh`(GitHub CLI)は devcontainer feature
+  (`ghcr.io/devcontainers/features/github-cli`)で導入するが、postCreate 時点では
+  未認証なので `gh` を使う自動処理(`gh skill` 等)は不可。各自が初回に `gh auth login` する。
 - Python パッケージはイメージに焼かず `postCreate.sh` の `uv sync` で入れる
   (依存変更でイメージ再ビルド不要)。認証情報・データもイメージに焼かない。
 - **`.venv` は名前付き volume に隔離する**(`devcontainer.json` の `mounts`)。リポジトリは
