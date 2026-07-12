@@ -14,6 +14,7 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update \
         jq locales tzdata \
     && sed -i -E 's/^# (ja_JP\.UTF-8 UTF-8)/\1/' /etc/locale.gen \
     && locale-gen \
+    && locale -a | grep -qiE '^ja_JP\.utf-?8$' \
     && ln -sf /usr/share/zoneinfo/Asia/Tokyo /etc/localtime \
     && echo "Asia/Tokyo" > /etc/timezone \
     && apt-get clean \

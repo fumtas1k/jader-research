@@ -69,6 +69,10 @@ uv のバージョンは 2 箇所で固定しており、上げるときは両�
 `.devcontainer/Dockerfile`(`ghcr.io/astral-sh/uv:X.Y.Z`)と
 `.github/workflows/ci.yml`(`setup-uv` の `version:`)。
 
+devcontainer feature のダイジェストは `.devcontainer/devcontainer-lock.json` で固定している。
+`github-cli:1` を上げるときは手で digest を書き換えず、`devcontainer upgrade --workspace-folder .`
+で lock を再生成する(手編集だと integrity と不整合になりうる)。
+
 ## devcontainer の設計方針
 
 - **Node を入れない。** marimo-pair スキルは `uvx deno -A npm:skills ...` で導入する
