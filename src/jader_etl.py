@@ -273,7 +273,8 @@ def _build_dedup(
     キー = 性別 + 年齢層 + 被疑薬成分集合 + PT集合 + 8桁発現日(全一致)。
     欠損・曖昧値を含む症例は単独グループ。補助列が無ければ全症例単独に degrade。
     代表選定は 2×2 に影響しない(グループ内はキー一致)。provenance 用に
-    demo 非空列数 → 報告年度四半期(新しい) → 識別番号(大きい) で決定的に1件選ぶ。
+    demo 非空列数 → 報告年度四半期(文字列降順)→ 識別番号(大きい)で決定的に1件選ぶ
+    (タイブレークは決定性のみ保証。四半期の辞書順は厳密な新旧順ではない)。
     """
     case_demo = _require(demo_cols, "case_id")
     case_drug = _require(drug_cols, "case_id")
@@ -288,8 +289,15 @@ def _build_dedup(
 
     cases = con.execute("SELECT case_id FROM v_case").pl()
 
-    # 補助列(性別・年齢・発現日)が揃わなければ重複排除を無効化(全員単独グループ)
+    # 補助列(性別・年齢・発現日)が揃わなければ重複排除を無効化(全員単独グループ)。
+    # 「黙ってスキップしない」方針に沿い、どの列が欠けて無効化したかを明示する。
     if sex_col is None or age_col is None or onset_col is None:
+        missing = [
+            name
+            for name, col in [("性別", sex_col), ("年齢", age_col), ("発現日", onset_col)]
+            if col is None
+        ]
+        print(f"  重複排除を無効化(補助列欠如: {', '.join(missing)})— 全症例を単独グループとする")
         dup = cases.with_columns(
             pl.int_range(0, pl.len()).alias("dup_group_id"),
             pl.lit(True).alias("is_representative"),
@@ -343,7 +351,9 @@ def _build_dedup(
         .agg(pl.col("onset_norm").min().alias("onset_min"))
     )
 
-    # demo 特徴量(性別・年齢・報告年度四半期・非空列数)。demo は症例一意。
+    # demo 特徴量(性別・年齢・報告年度四半期・非空列数)。
+    # demo は累積配布で同一識別番号が別版(属性更新)で複数行入りうるため、
+    # 症例ごとに決定的に1行を選ぶ(keep="first" だとファイル読込順で採用属性が変わる)。
     demo_df = con.execute(
         "SELECT " + ", ".join(f'"{c}"' for c in demo_cols) + " FROM demo"
     ).pl()
@@ -364,7 +374,14 @@ def _build_dedup(
             period_expr,
             nonempty,
         )
-        .unique(subset=["case_id"], keep="first")
+        # 代表選定と同じ規則: 非空列数↓ → 四半期↓ → 性別・年齢の辞書順で先頭を採る。
+        .sort(
+            ["case_id", "nonempty", "period", "sex", "age"],
+            descending=[False, True, True, False, False],
+            nulls_last=True,
+        )
+        .group_by("case_id", maintain_order=True)
+        .first()
     )
 
     feat = (
@@ -586,7 +603,12 @@ def top_values(
     limit: int = 300,
     dedup: bool = False,
 ) -> list[str]:
-    """頻度上位の医薬品(一般名)または有害事象。dedup=True は代表症例のみで集計。"""
+    """頻度上位の医薬品(一般名)または有害事象。dedup=True は代表症例のみで集計。
+
+    ランキング用途のため compute_signal/screen_drug のような被疑薬限定ガードは掛けない
+    (全関与を対象にする)。dedup=True では母集団が v_case_dedup に切り替わるだけで、
+    非 dedup 側の v_case JOIN は挟まない(頻度順位に DEMO 非掲載除外は影響しないため)。
+    """
     pop_join = "JOIN v_case_dedup USING (case_id)" if dedup else ""
     if target == "drug":
         sql = f"""

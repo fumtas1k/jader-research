@@ -468,3 +468,45 @@ def test_representative_is_order_independent(tmp_path):
         assert rep1 == rep2
         # D001/D002 グループの代表は非空列数の多い D002 で固定
         assert "D002" in rep1 and "D001" not in rep1
+
+
+def test_demo_duplicate_case_rows_are_order_independent(tmp_path):
+    """demo に同一識別番号が別版で複数行あっても、読込順で dedup 結果が変わらない。
+
+    累積配布では demo に同一識別番号の属性更新版が入りうる。決定的に1行選ばないと
+    採用される性別次第で D001 が D002 と統合されたりされなかったりする(再現性欠陥)。
+    """
+    import csv as _csv
+
+    def _read(p):
+        with open(p, encoding="cp932", newline="") as f:
+            return list(_csv.reader(f))
+
+    def _build(order: str) -> Path:
+        d = tmp_path / order
+        d.mkdir()
+        make_dedup_fixture_csvs(d)
+        rows = _read(d / "demo202601.csv")
+        header, body = rows[0], rows[1:]
+        # D001 の別版: 性別違い(女性)・より完全(体重あり)・新しい四半期。
+        # 決定的選択なら常にこの新版が採られ、D001 のキーは D002(男性)と別になる。
+        newer = ["D001", "1", "女性", "60歳代", "60kg", "2020・第四"]
+        idx = next(i for i, r in enumerate(body) if r[0] == "D001")
+        pair = [newer, body[idx]] if order == "new_first" else [body[idx], newer]
+        body = body[:idx] + pair + body[idx + 1 :]
+        _write_cp932(d / "demo202601.csv", [header] + body)
+        db = d / "j.duckdb"
+        etl.build_database(d, db)
+        return db
+
+    with etl.connect(_build("new_first")) as ca, etl.connect(_build("old_first")) as cb:
+        sql_grp = "SELECT case_id, dup_group_id FROM case_dupgroup"
+        grp_a = {r[0]: r[1] for r in ca.execute(sql_grp).fetchall()}
+        grp_b = {r[0]: r[1] for r in cb.execute(sql_grp).fetchall()}
+        rep_a = {r[0] for r in ca.execute("SELECT case_id FROM v_case_dedup").fetchall()}
+        rep_b = {r[0] for r in cb.execute("SELECT case_id FROM v_case_dedup").fetchall()}
+        # 代表集合も「D001 と D002 が同一グループか」も読込順に依らず一致
+        assert rep_a == rep_b
+        assert (grp_a["D001"] == grp_a["D002"]) == (grp_b["D001"] == grp_b["D002"])
+        # 決定的選択では新版(女性)が採られ、D001 は D002 と別グループ
+        assert grp_a["D001"] != grp_a["D002"]
