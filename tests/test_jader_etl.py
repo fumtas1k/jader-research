@@ -404,6 +404,14 @@ def test_dedup_false_is_backward_compatible(con):
     assert (res.a, res.b, res.c, res.d) == (10, 10, 5, 75)
 
 
+def test_dedup_true_equals_false_when_degraded(con):
+    # 補助列が無い(degrade)DB では v_case_dedup == v_case なので、
+    # dedup=True(被疑薬)と dedup=False は同一の 2x2 を返す
+    raw = etl.compute_signal(con, "薬A", "事象E", "被疑薬")
+    ded = etl.compute_signal(con, "薬A", "事象E", "被疑薬", dedup=True)
+    assert (ded.a, ded.b, ded.c, ded.d) == (raw.a, raw.b, raw.c, raw.d) == (10, 10, 5, 75)
+
+
 def test_dedup_not_merged_cases(dedup_con):
     # 日付違い / 6桁 / 性別不明 / 無効暦日 はいずれも統合されない
     assert _group_of(dedup_con, "D020") != _group_of(dedup_con, "D021")  # 1日違い

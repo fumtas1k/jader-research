@@ -304,12 +304,14 @@ def _build_dedup(
         f'WHERE "{involvement}" = \'{inv_val}\' AND "{generic}" IS NOT NULL '
         f'AND "{generic}" <> \'\' AND "{case_drug}" IS NOT NULL AND "{case_drug}" <> \'\''
     ).pl()
+    # 集合内側の区切りは ␞(U+241E)。外側のキー連結(␟, U+241F)と別文字にすることで、
+    # 薬剤名/PT に "|" 等が混じっても集合境界とフィールド境界が衝突しないようにする。
     drug_set = (
         drug_pairs.with_columns(
             pl.col("v").str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars()
         )
         .group_by("case_id")
-        .agg(pl.col("v").unique().sort().str.join("|").alias("drug_set"))
+        .agg(pl.col("v").unique().sort().str.join("␞").alias("drug_set"))
     )
 
     # PT集合
@@ -323,7 +325,7 @@ def _build_dedup(
             pl.col("v").str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars()
         )
         .group_by("case_id")
-        .agg(pl.col("v").unique().sort().str.join("|").alias("pt_set"))
+        .agg(pl.col("v").unique().sort().str.join("␞").alias("pt_set"))
     )
 
     # 発現日 → 症例内で最早の妥当8桁(distinct 値だけ正規化して高速化)
@@ -374,7 +376,9 @@ def _build_dedup(
 
     # キー妥当性: 性別は空/不明でない、年齢は数字始まりの年齢層、成分/PT/発現日あり
     age_valid = pl.col("age").fill_null("").str.contains(r"^[0-9]")
-    sex_valid = pl.col("sex").fill_null("").is_in(["", "不明"]).not_()
+    sex_valid = (
+        pl.col("sex").fill_null("").str.strip_chars().is_in(["", "不明"]).not_()
+    )
     key_valid = (
         sex_valid
         & age_valid
