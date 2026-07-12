@@ -53,10 +53,12 @@ COLUMN_CANDIDATES = {
     "drug_brand": ["医薬品(販売名)", "販売名"],
     "involvement": ["医薬品の関与"],
     "reaction": ["有害事象"],
-    # --- dedup 補助列(hard-require しない。無ければ重複排除を無効化) ---
+    # --- dedup 補助列(hard-require しない。無いと degrade) ---
+    # sex/age/onset_date が欠けると重複排除を無効化(全症例単独グループ)。
+    # report_period は重複キーではなく代表症例のタイブレーク専用。
     "sex": ["性別"],
     "age": ["年齢"],
-    "report_period": ["報告年度・四半期", "報告年度"],
+    "report_period": ["報告年度・四半期", "報告年度"],  # タイブレーク専用
     "onset_date": ["有害事象の発現日", "発現日"],
 }
 
@@ -296,10 +298,11 @@ def _build_dedup(
         return
 
     # 被疑薬成分集合(NFKC 正規化 → distinct → ソート → 連結)
+    inv_val = INVOLVEMENT_VALUES[0]
     drug_pairs = con.execute(
         f'SELECT DISTINCT "{case_drug}" AS case_id, "{generic}" AS v FROM drug '
-        f'WHERE "{involvement}" = \'被疑薬\' AND "{generic}" IS NOT NULL AND "{generic}" <> \'\' '
-        f'AND "{case_drug}" IS NOT NULL AND "{case_drug}" <> \'\''
+        f'WHERE "{involvement}" = \'{inv_val}\' AND "{generic}" IS NOT NULL '
+        f'AND "{generic}" <> \'\' AND "{case_drug}" IS NOT NULL AND "{case_drug}" <> \'\''
     ).pl()
     drug_set = (
         drug_pairs.with_columns(
