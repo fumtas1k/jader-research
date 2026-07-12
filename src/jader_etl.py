@@ -63,6 +63,13 @@ COLUMN_CANDIDATES = {
 }
 
 
+# 前後から除去する文字集合。スカラー版(str.strip)と polars 版(str.strip_chars)で
+# 既定の空白集合が食い違う(Python は C0 制御 U+001C–U+001F を空白扱い、polars の
+# Unicode White_Space は非空白)ため、明示的に同一集合を共有して byte 一致を保証する。
+# C0 制御(U+0000–U+001F)+ 半角空白を網羅(NFKC で全角/NBSP 空白は半角空白に畳まれる)。
+_STRIP_CHARS = "".join(chr(c) for c in range(0x20)) + " "
+
+
 def _normalize(s: str) -> str:
     """全角/半角・空白を吸収した比較用キー。全角括弧（）→ () なども統一。
 
@@ -70,7 +77,7 @@ def _normalize(s: str) -> str:
     polars 版 `_normalize_value_expr` と必ず一致させること
     (`test_normalize_scalar_matches_expr` が担保)。
     """
-    return unicodedata.normalize("NFKC", str(s)).replace(" ", "").strip()
+    return unicodedata.normalize("NFKC", str(s)).replace(" ", "").strip(_STRIP_CHARS)
 
 
 def _normalize_value_expr(col: str) -> pl.Expr:
@@ -79,7 +86,9 @@ def _normalize_value_expr(col: str) -> pl.Expr:
     dedup キー構築(drug_set/pt_set)と正規化マッチングテーブル構築の両方で使い、
     「キー側の正規化」と「照合側の正規化」を byte 一致させる(F2 対策の要)。
     """
-    return pl.col(col).str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars()
+    return (
+        pl.col(col).str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars(_STRIP_CHARS)
+    )
 
 
 def normalize_onset(value: str | None) -> str | None:

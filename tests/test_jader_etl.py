@@ -519,7 +519,12 @@ def test_normalize_scalar_matches_expr():
     dedup キーの束ね方(polars 式)と照合クエリの正規化(スカラー)が食い違うと
     F2 が再燃する。両実装の一致を明示的に固定する。
     """
-    samples = ["薬A", "薬Ａ", "薬 A", "ＡＢＣ", "ｱ", "ﾊﾞ", "  x  ", "（）", "薬\tA", "ｶﾌﾟｾﾙ"]
+    samples = [
+        "薬A", "薬Ａ", "薬 A", "ＡＢＣ", "ｱ", "ﾊﾞ", "  x  ", "（）", "薬\tA", "ｶﾌﾟｾﾙ",
+        # C0 情報区切り制御文字(U+001C–U+001F)。Python str.strip と polars
+        # str.strip_chars の既定空白集合が食い違うクラス(F7)。両者一致を明示的に固定。
+        "\x1f薬A", "薬A\x1c", "\x1e 薬A \x1d", "\x00薬A\x1f",
+    ]
     got_expr = (
         pl.DataFrame({"v": samples})
         .with_columns(etl._normalize_value_expr("v"))["v"]
