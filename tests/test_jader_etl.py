@@ -92,6 +92,17 @@ def test_resolve_column_missing_returns_none():
     assert etl.resolve_column(["識別番号"], ["有害事象"]) is None
 
 
+def test_resolve_dedup_aux_columns():
+    demo = ["識別番号", "報告回数", "性別", "年齢", "報告年度・四半期"]
+    reac = ["識別番号", "有害事象", "有害事象の発現日"]
+    assert etl.resolve_column(demo, etl.COLUMN_CANDIDATES["sex"]) == "性別"
+    assert etl.resolve_column(demo, etl.COLUMN_CANDIDATES["age"]) == "年齢"
+    assert etl.resolve_column(demo, etl.COLUMN_CANDIDATES["report_period"]) == "報告年度・四半期"
+    assert etl.resolve_column(reac, etl.COLUMN_CANDIDATES["onset_date"]) == "有害事象の発現日"
+    # 無い場合は None(hard-fail しない)
+    assert etl.resolve_column(["識別番号"], etl.COLUMN_CANDIDATES["onset_date"]) is None
+
+
 # --- ETL ------------------------------------------------------------------------
 def test_build_counts(con):
     # DEMO に無い X998/X999 は母集団に入らない

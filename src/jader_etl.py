@@ -53,6 +53,11 @@ COLUMN_CANDIDATES = {
     "drug_brand": ["医薬品(販売名)", "販売名"],
     "involvement": ["医薬品の関与"],
     "reaction": ["有害事象"],
+    # --- dedup 補助列(hard-require しない。無ければ重複排除を無効化) ---
+    "sex": ["性別"],
+    "age": ["年齢"],
+    "report_period": ["報告年度・四半期", "報告年度"],
+    "onset_date": ["有害事象の発現日", "発現日"],
 }
 
 
