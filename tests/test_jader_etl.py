@@ -332,6 +332,19 @@ def test_top_values(con):
         etl.top_values(con, "banana")
 
 
+def test_dup_groups_helper(dedup_con):
+    g = etl.dup_groups(dedup_con, min_size=2)
+    # サイズ2以上: {D001,D002} と {D010,D011,D012}
+    sizes = sorted(g["n"].to_list())
+    assert sizes == [2, 3]
+
+
+def test_top_values_dedup(dedup_con):
+    # dedup=True でも drug/event の一覧が取れる(件数は代表のみ)
+    drugs = etl.top_values(dedup_con, "drug", 20, dedup=True)
+    assert "薬A" in drugs
+
+
 def test_dedup_views_exist_and_degrade_without_aux(con):
     # 補助列が無い既存フィクスチャでは重複排除は無効化され、代表=全症例
     n_case = con.execute("SELECT COUNT(*) FROM v_case").fetchone()[0]

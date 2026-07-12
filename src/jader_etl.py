@@ -580,21 +580,40 @@ def top_values(
     con: duckdb.DuckDBPyConnection,
     target: str,
     limit: int = 300,
+    dedup: bool = False,
 ) -> list[str]:
-    """頻度上位の医薬品(一般名)または有害事象を返す。target は 'drug' か 'event'。"""
+    """頻度上位の医薬品(一般名)または有害事象。dedup=True は代表症例のみで集計。"""
+    pop_join = "JOIN v_case_dedup USING (case_id)" if dedup else ""
     if target == "drug":
-        sql = """
-            SELECT drug AS name FROM v_case_drug
+        sql = f"""
+            SELECT drug AS name FROM v_case_drug {pop_join}
             GROUP BY drug ORDER BY COUNT(DISTINCT case_id) DESC LIMIT ?
         """
     elif target == "event":
-        sql = """
-            SELECT event AS name FROM v_case_event
+        sql = f"""
+            SELECT event AS name FROM v_case_event {pop_join}
             GROUP BY event ORDER BY COUNT(DISTINCT case_id) DESC LIMIT ?
         """
     else:
         raise ValueError("target は 'drug' か 'event' を指定してください")
     return con.execute(sql, [limit]).pl()["name"].to_list()
+
+
+def dup_groups(con: duckdb.DuckDBPyConnection, min_size: int = 2) -> pl.DataFrame:
+    """サイズ min_size 以上の重複グループを返す(誤統合の目視点検用)。
+
+    JADER にはナラティブや gold standard が無いため精度は数値化できない。
+    Kiguba 2024 が推奨する手動確認(spot-check)の入口として使う。
+    """
+    return con.execute(
+        """
+        SELECT dup_group_id, COUNT(*) AS n, list(case_id) AS case_ids
+        FROM case_dupgroup
+        GROUP BY dup_group_id HAVING COUNT(*) >= ?
+        ORDER BY n DESC, dup_group_id
+        """,
+        [min_size],
+    ).pl()
 
 
 def _add_stats(df: pl.DataFrame, min_cases: int = 3) -> pl.DataFrame:
