@@ -305,6 +305,26 @@ def test_screen_drug_no_negative_cells(con):
             assert (df[col] < 0).sum() == 0, f"{col} が負 (involvement={inv})"
 
 
+def test_screen_drug_dedup_matches_compute_signal(dedup_con):
+    # dedup 版でも screen_drug と compute_signal が一致(2系統一致)
+    df = etl.screen_drug(dedup_con, "薬A", "被疑薬", top_n=10, min_cases=1, dedup=True)
+    row = df.filter(df["event"] == "事象E").to_dicts()[0]
+    res = etl.compute_signal(dedup_con, "薬A", "事象E", "被疑薬", min_cases=1, dedup=True)
+    assert (row["a"], row["b"], row["c"], row["d"]) == (res.a, res.b, res.c, res.d)
+
+
+def test_screen_drug_dedup_no_negative_cells(dedup_con):
+    # DEMO 非掲載 X900 混入下でも dedup=True で負セルが出ない(参照切替漏れ検出)
+    df = etl.screen_drug(dedup_con, "薬A", "被疑薬", top_n=10, min_cases=1, dedup=True)
+    for col in ["a", "b", "c", "d"]:
+        assert (df[col] < 0).sum() == 0, f"{col} が負"
+
+
+def test_screen_drug_dedup_requires_suspect(dedup_con):
+    with pytest.raises(ValueError, match="被疑薬"):
+        etl.screen_drug(dedup_con, "薬A", "併用薬", dedup=True)
+
+
 def test_top_values(con):
     assert etl.top_values(con, "drug", 5) == ["薬A", "薬B"]
     assert etl.top_values(con, "event", 5)[0] == "事象E"

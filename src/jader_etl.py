@@ -637,26 +637,32 @@ def screen_drug(
     involvement: str | None = None,
     top_n: int = 30,
     min_cases: int = 3,
+    dedup: bool = False,
 ) -> pl.DataFrame:
     """1 つの医薬品について、共起する有害事象の 2x2 を一括構築し ROR/PRR を計算。
 
     2x2 を SQL で全事象ぶん一度に作り、統計量は polars でベクトル計算する。
     戻り値は ROR 降順に並んだ polars DataFrame。
 
-    母集団は compute_signal と同じく v_case(DEMO 由来)。DRUG/REAC 側にしか
-    現れない識別番号を除外しないと d が負になりうるため、必ず v_case と突合する。
+    母集団は compute_signal と同じく既定で v_case(DEMO 由来)。DRUG/REAC 側にしか
+    現れない識別番号を除外しないと d が負になりうるため、必ず母集団ビューと突合する。
+
+    dedup=True は同一症例の重複報告(Task 3 の v_case_dedup)を代表症例のみに
+    畳んだ母集団で計算する感度分析用。重複キーが被疑薬成分に基づくため、
+    involvement='被疑薬' のときのみ使用でき、それ以外は ValueError(compute_signal と同じ)。
     """
+    population = _population(dedup, involvement)
     inv_clause = ""
     dcase_params: list = [drug]
     if involvement:
         inv_clause = "AND cd.involvement = ?"
         dcase_params = [drug, involvement]
 
-    n_total = con.execute("SELECT COUNT(*) FROM v_case").fetchone()[0]
+    n_total = con.execute(f"SELECT COUNT(*) FROM {population}").fetchone()[0]
     drug_total = con.execute(
         f"""
         SELECT COUNT(DISTINCT cd.case_id)
-        FROM v_case_drug cd JOIN v_case USING (case_id)
+        FROM v_case_drug cd JOIN {population} USING (case_id)
         WHERE cd.drug = ? {inv_clause}
         """,
         dcase_params,
@@ -666,12 +672,12 @@ def screen_drug(
     sql = f"""
         WITH dcases AS (
             SELECT DISTINCT cd.case_id
-            FROM v_case_drug cd JOIN v_case USING (case_id)
+            FROM v_case_drug cd JOIN {population} USING (case_id)
             WHERE cd.drug = ? {inv_clause}
         ),
         ecases AS (
             SELECT DISTINCT ce.case_id, ce.event
-            FROM v_case_event ce JOIN v_case USING (case_id)
+            FROM v_case_event ce JOIN {population} USING (case_id)
         )
         SELECT
             e.event AS event,
