@@ -77,6 +77,81 @@ def con(db_path):
     con.close()
 
 
+def make_dedup_fixture_csvs(out_dir: Path) -> None:
+    """重複排除の決定論ルールを検証する合成データ(補助列あり)。"""
+    demo = [["識別番号", "報告回数", "性別", "年齢", "体重", "報告年度・四半期"]]
+
+    def drow(cid, sex, age, wt, period):
+        return [cid, "1", sex, age, wt, period]
+
+    demo += [
+        drow("D001", "男性", "60歳代", "", "2020・第一"),
+        drow("D002", "男性", "60歳代", "60kg", "2020・第二"),  # 非空多い→代表
+        drow("D010", "女性", "40歳代", "", "2020・第一"),
+        drow("D011", "女性", "40歳代", "", "2020・第一"),
+        drow("D012", "女性", "40歳代", "", "2020・第一"),
+        drow("D020", "男性", "50歳代", "", "2020・第一"),
+        drow("D021", "男性", "50歳代", "", "2020・第一"),
+        drow("D030", "男性", "30歳代", "", "2020・第一"),
+        drow("D031", "男性", "30歳代", "", "2020・第一"),
+        drow("D040", "不明", "60歳代", "", "2020・第一"),
+        drow("D041", "不明", "60歳代", "", "2020・第一"),
+        drow("D050", "男性", "20歳代", "", "2020・第一"),
+    ]
+    drug = [["識別番号", "報告回数", "医薬品(一般名)", "医薬品(販売名)", "医薬品の関与"]]
+
+    def grow(cid, name, inv):
+        return [cid, "1", name, name + "錠", inv]
+
+    drug += [
+        grow("D001", "薬A", "被疑薬"), grow("D001", "薬X", "併用薬"),
+        grow("D002", "薬A", "被疑薬"),
+        grow("D010", "薬B", "被疑薬"), grow("D011", "薬B", "被疑薬"), grow("D012", "薬B", "被疑薬"),
+        grow("D020", "薬C", "被疑薬"), grow("D021", "薬C", "被疑薬"),
+        grow("D030", "薬D", "被疑薬"), grow("D031", "薬D", "被疑薬"),
+        grow("D040", "薬E", "被疑薬"), grow("D041", "薬E", "被疑薬"),
+        grow("D050", "薬F", "被疑薬"),
+        grow("X900", "薬A", "被疑薬"),  # DEMO 非掲載トラップ
+    ]
+    reac = [["識別番号", "報告回数", "有害事象", "転帰", "有害事象の発現日"]]
+
+    def rrow(cid, ev, onset):
+        return [cid, "1", ev, "回復", onset]
+
+    reac += [
+        rrow("D001", "事象E", "20200101"), rrow("D002", "事象E", "20200101"),
+        rrow("D010", "事象F", "20200202"), rrow("D011", "事象F", "20200202"),
+        rrow("D012", "事象F", "20200202"),
+        rrow("D020", "事象G", "20200303"), rrow("D021", "事象G", "20200304"),
+        rrow("D030", "事象H", "202003"), rrow("D031", "事象H", "202003"),
+        rrow("D040", "事象I", "20200505"), rrow("D041", "事象I", "20200505"),
+        rrow("D050", "事象J", "20200230"),
+        rrow("X900", "事象E", "20200101"),  # DEMO 非掲載トラップ
+    ]
+    hist = [["識別番号", "原疾患等"], ["D001", "高血圧"]]
+    _write_cp932(out_dir / "demo202601.csv", demo)
+    _write_cp932(out_dir / "drug202601.csv", drug)
+    _write_cp932(out_dir / "reac202601.csv", reac)
+    _write_cp932(out_dir / "hist202601.csv", hist)
+
+
+@pytest.fixture(scope="module")
+def dedup_con(tmp_path_factory):
+    d = tmp_path_factory.mktemp("dedup_csvs")
+    make_dedup_fixture_csvs(d)
+    db = tmp_path_factory.mktemp("dedup_db") / "jader.duckdb"
+    etl.build_database(d, db)
+    con = etl.connect(db)
+    yield con
+    con.close()
+
+
+def _group_of(con, case_id):
+    return con.execute(
+        "SELECT dup_group_id FROM case_dupgroup WHERE case_id = ?", [case_id]
+    ).fetchone()[0]
+
+
 # --- 列名解決 -------------------------------------------------------------------
 def test_resolve_column_normalizes_width():
     # 全角括弧の実列名を半角括弧の候補で解決できる
@@ -252,6 +327,37 @@ def test_dedup_views_exist_and_degrade_without_aux(con):
         "(SELECT dup_group_id FROM case_dupgroup GROUP BY dup_group_id HAVING COUNT(*)>1)"
     ).fetchone()[0]
     assert dup == 0
+
+
+def test_dedup_pair_merged(dedup_con):
+    # D001/D002 は同一キー → 同一グループ、代表は非空列数の多い D002
+    assert _group_of(dedup_con, "D001") == _group_of(dedup_con, "D002")
+    rep = dedup_con.execute(
+        "SELECT case_id FROM v_case_dedup WHERE case_id IN ('D001','D002')"
+    ).fetchall()
+    assert rep == [("D002",)]
+
+
+def test_dedup_triple_merged(dedup_con):
+    g = {_group_of(dedup_con, c) for c in ["D010", "D011", "D012"]}
+    assert len(g) == 1  # 3 件が 1 グループ
+    n_rep = dedup_con.execute(
+        "SELECT COUNT(*) FROM v_case_dedup WHERE case_id IN ('D010','D011','D012')"
+    ).fetchone()[0]
+    assert n_rep == 1
+
+
+def test_dedup_not_merged_cases(dedup_con):
+    # 日付違い / 6桁 / 性別不明 / 無効暦日 はいずれも統合されない
+    assert _group_of(dedup_con, "D020") != _group_of(dedup_con, "D021")  # 1日違い
+    assert _group_of(dedup_con, "D030") != _group_of(dedup_con, "D031")  # 6桁
+    assert _group_of(dedup_con, "D040") != _group_of(dedup_con, "D041")  # 性別不明
+    # D050(無効暦日)は単独
+    n = dedup_con.execute(
+        "SELECT COUNT(*) FROM case_dupgroup WHERE dup_group_id = "
+        "(SELECT dup_group_id FROM case_dupgroup WHERE case_id='D050')"
+    ).fetchone()[0]
+    assert n == 1
 
 
 def test_normalize_onset_valid_and_invalid():
