@@ -234,6 +234,26 @@ def test_top_values(con):
         etl.top_values(con, "banana")
 
 
+def test_dedup_views_exist_and_degrade_without_aux(con):
+    # 補助列が無い既存フィクスチャでは重複排除は無効化され、代表=全症例
+    n_case = con.execute("SELECT COUNT(*) FROM v_case").fetchone()[0]
+    n_group = con.execute("SELECT COUNT(*) FROM case_dupgroup").fetchone()[0]
+    n_rep = con.execute("SELECT COUNT(*) FROM v_case_dedup").fetchone()[0]
+    assert n_group == n_case            # 1 症例 1 行
+    assert n_rep == n_case              # degrade: 全員代表(単独グループ)
+    # v_case_dedup ⊆ v_case
+    leak = con.execute(
+        "SELECT COUNT(*) FROM v_case_dedup WHERE case_id NOT IN (SELECT case_id FROM v_case)"
+    ).fetchone()[0]
+    assert leak == 0
+    # グループIDは全てユニーク(単独グループ)
+    dup = con.execute(
+        "SELECT COUNT(*) FROM "
+        "(SELECT dup_group_id FROM case_dupgroup GROUP BY dup_group_id HAVING COUNT(*)>1)"
+    ).fetchone()[0]
+    assert dup == 0
+
+
 def test_normalize_onset_valid_and_invalid():
     assert etl.normalize_onset("20200101") == "20200101"
     assert etl.normalize_onset(" 20200101 ") == "20200101"  # 前後空白は許容

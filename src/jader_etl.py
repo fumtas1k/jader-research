@@ -257,6 +257,184 @@ def _build_database(con: duckdb.DuckDBPyConnection, input_paths: list[Path]) -> 
     print(f"  医薬品(一般名, distinct): {n_drug:,}")
     print(f"  有害事象(distinct):       {n_event:,}")
 
+    _build_dedup(con, demo_cols, drug_cols, reac_cols)
+
+
+def _build_dedup(
+    con: duckdb.DuckDBPyConnection,
+    demo_cols: list[str],
+    drug_cols: list[str],
+    reac_cols: list[str],
+) -> None:
+    """決定論キーで症例を束ね、非破壊の重複グループ表とビューを作る。
+
+    キー = 性別 + 年齢層 + 被疑薬成分集合 + PT集合 + 8桁発現日(全一致)。
+    欠損・曖昧値を含む症例は単独グループ。補助列が無ければ全症例単独に degrade。
+    代表選定は 2×2 に影響しない(グループ内はキー一致)。provenance 用に
+    demo 非空列数 → 報告年度四半期(新しい) → 識別番号(大きい) で決定的に1件選ぶ。
+    """
+    case_demo = _require(demo_cols, "case_id")
+    case_drug = _require(drug_cols, "case_id")
+    case_reac = _require(reac_cols, "case_id")
+    generic = _require(drug_cols, "drug_generic")
+    involvement = _require(drug_cols, "involvement")
+    reaction = _require(reac_cols, "reaction")
+    sex_col = resolve_column(demo_cols, COLUMN_CANDIDATES["sex"])
+    age_col = resolve_column(demo_cols, COLUMN_CANDIDATES["age"])
+    period_col = resolve_column(demo_cols, COLUMN_CANDIDATES["report_period"])
+    onset_col = resolve_column(reac_cols, COLUMN_CANDIDATES["onset_date"])
+
+    cases = con.execute("SELECT case_id FROM v_case").pl()
+
+    # 補助列(性別・年齢・発現日)が揃わなければ重複排除を無効化(全員単独グループ)
+    if sex_col is None or age_col is None or onset_col is None:
+        dup = cases.with_columns(
+            pl.int_range(0, pl.len()).alias("dup_group_id"),
+            pl.lit(True).alias("is_representative"),
+        )
+        _write_dupgroup(con, dup)
+        return
+
+    # 被疑薬成分集合(NFKC 正規化 → distinct → ソート → 連結)
+    drug_pairs = con.execute(
+        f'SELECT DISTINCT "{case_drug}" AS case_id, "{generic}" AS v FROM drug '
+        f'WHERE "{involvement}" = \'被疑薬\' AND "{generic}" IS NOT NULL AND "{generic}" <> \'\' '
+        f'AND "{case_drug}" IS NOT NULL AND "{case_drug}" <> \'\''
+    ).pl()
+    drug_set = (
+        drug_pairs.with_columns(
+            pl.col("v").str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars()
+        )
+        .group_by("case_id")
+        .agg(pl.col("v").unique().sort().str.join("|").alias("drug_set"))
+    )
+
+    # PT集合
+    pt_rows = con.execute(
+        f'SELECT DISTINCT "{case_reac}" AS case_id, "{reaction}" AS v FROM reac '
+        f'WHERE "{reaction}" IS NOT NULL AND "{reaction}" <> \'\' '
+        f'AND "{case_reac}" IS NOT NULL AND "{case_reac}" <> \'\''
+    ).pl()
+    pt_set = (
+        pt_rows.with_columns(
+            pl.col("v").str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars()
+        )
+        .group_by("case_id")
+        .agg(pl.col("v").unique().sort().str.join("|").alias("pt_set"))
+    )
+
+    # 発現日 → 症例内で最早の妥当8桁(distinct 値だけ正規化して高速化)
+    onset_rows = con.execute(
+        f'SELECT "{case_reac}" AS case_id, "{onset_col}" AS onset FROM reac '
+        f'WHERE "{case_reac}" IS NOT NULL AND "{case_reac}" <> \'\''
+    ).pl()
+    onset_map = onset_rows.select("onset").unique().with_columns(
+        pl.col("onset").map_elements(normalize_onset, return_dtype=pl.String).alias("onset_norm")
+    )
+    onset_min = (
+        onset_rows.join(onset_map, on="onset", how="left")
+        .filter(pl.col("onset_norm").is_not_null())
+        .group_by("case_id")
+        .agg(pl.col("onset_norm").min().alias("onset_min"))
+    )
+
+    # demo 特徴量(性別・年齢・報告年度四半期・非空列数)。demo は症例一意。
+    demo_df = con.execute(
+        "SELECT " + ", ".join(f'"{c}"' for c in demo_cols) + " FROM demo"
+    ).pl()
+    nonempty = pl.sum_horizontal(
+        [
+            (pl.col(c).is_not_null() & (pl.col(c).str.strip_chars() != "")).cast(pl.Int32)
+            for c in demo_cols
+        ]
+    ).alias("nonempty")
+    period_expr = (
+        pl.col(period_col).alias("period") if period_col else pl.lit("").alias("period")
+    )
+    demo_feat = (
+        demo_df.select(
+            pl.col(case_demo).alias("case_id"),
+            pl.col(sex_col).alias("sex"),
+            pl.col(age_col).alias("age"),
+            period_expr,
+            nonempty,
+        )
+        .unique(subset=["case_id"], keep="first")
+    )
+
+    feat = (
+        cases.join(demo_feat, on="case_id", how="left")
+        .join(drug_set, on="case_id", how="left")
+        .join(pt_set, on="case_id", how="left")
+        .join(onset_min, on="case_id", how="left")
+    )
+
+    # キー妥当性: 性別は空/不明でない、年齢は数字始まりの年齢層、成分/PT/発現日あり
+    age_valid = pl.col("age").fill_null("").str.contains(r"^[0-9]")
+    sex_valid = pl.col("sex").fill_null("").is_in(["", "不明"]).not_()
+    key_valid = (
+        sex_valid
+        & age_valid
+        & pl.col("drug_set").is_not_null()
+        & pl.col("pt_set").is_not_null()
+        & pl.col("onset_min").is_not_null()
+    )
+    feat = feat.with_columns(
+        key_valid.alias("key_valid"),
+        pl.col("period").fill_null(""),
+        pl.col("nonempty").fill_null(0),
+    ).with_columns(
+        pl.when(key_valid)
+        .then(pl.concat_str(["sex", "age", "drug_set", "pt_set", "onset_min"], separator="␟"))
+        .otherwise(None)
+        .alias("key")
+    )
+
+    # グループID: 妥当キーは同一キーで同一ID、無効キーは各自ユニークID
+    valid = feat.filter(pl.col("key_valid")).with_columns(
+        (pl.col("key").rank("dense").cast(pl.Int64) - 1).alias("dup_group_id")
+    )
+    max_gid = int(valid["dup_group_id"].max()) if valid.height else -1
+    invalid = feat.filter(pl.col("key_valid").not_()).with_columns(
+        (pl.lit(max_gid + 1) + pl.int_range(0, pl.len())).alias("dup_group_id")
+    )
+    allrows = pl.concat(
+        [
+            valid.select("case_id", "dup_group_id", "nonempty", "period"),
+            invalid.select("case_id", "dup_group_id", "nonempty", "period"),
+        ]
+    )
+
+    # 代表: グループ内で 非空列数↓ → 報告年度四半期↓ → 識別番号↓ の先頭
+    ordered = allrows.sort(
+        ["dup_group_id", "nonempty", "period", "case_id"],
+        descending=[False, True, True, True],
+    )
+    reps = ordered.group_by("dup_group_id", maintain_order=True).first().select(
+        "dup_group_id", pl.col("case_id").alias("rep_id")
+    )
+    dup = (
+        allrows.join(reps, on="dup_group_id", how="left")
+        .with_columns((pl.col("case_id") == pl.col("rep_id")).alias("is_representative"))
+        .select("case_id", "dup_group_id", "is_representative")
+    )
+    _write_dupgroup(con, dup)
+
+
+def _write_dupgroup(con: duckdb.DuckDBPyConnection, dup: pl.DataFrame) -> None:
+    """重複グループ DataFrame を DuckDB へ書き、ビュー v_case_dupgroup / v_case_dedup を作る。"""
+    con.register("_dupgroup_df", dup)
+    con.execute("CREATE OR REPLACE TABLE case_dupgroup AS SELECT * FROM _dupgroup_df")
+    con.unregister("_dupgroup_df")
+    con.execute("CREATE OR REPLACE VIEW v_case_dupgroup AS SELECT * FROM case_dupgroup")
+    con.execute(
+        "CREATE OR REPLACE VIEW v_case_dedup AS "
+        "SELECT case_id FROM case_dupgroup WHERE is_representative"
+    )
+    n_case = con.execute("SELECT COUNT(*) FROM v_case").fetchone()[0]
+    n_rep = con.execute("SELECT COUNT(*) FROM v_case_dedup").fetchone()[0]
+    print(f"  重複グループ: 代表 {n_rep:,} / 全 {n_case:,} 症例(重複候補 {n_case - n_rep:,})")
+
 
 # --- シグナル検出 --------------------------------------------------------------
 @dataclass
