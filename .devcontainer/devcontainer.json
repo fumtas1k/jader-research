@@ -12,6 +12,14 @@
   // 上の "build" ブロックをコメントアウトし、下の一行を有効にして OWNER を置換:
   // "image": "ghcr.io/OWNER/jader-research:latest",
 
+  // gh(GitHub CLI)を devcontainer feature で導入(PR 作成・issue 操作等に使う)。
+  // 認証はイメージに焼かず、各自が初回に `gh auth login` する(postCreate では未認証)。
+  // devcontainer-lock.json が固定するのは feature(インストーラ)のダイジェストのみで、
+  // gh 本体は latest 追従(ビルド時刻で版が変わりうる)。gh は開発補助ツールのため版ズレは許容する。
+  "features": {
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+
   "forwardPorts": [2718],
   "portsAttributes": {
     "2718": { "label": "marimo", "onAutoForward": "notify" }
