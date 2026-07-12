@@ -31,6 +31,7 @@ import unicodedata
 import zipfile
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import duckdb
@@ -52,12 +53,38 @@ COLUMN_CANDIDATES = {
     "drug_brand": ["医薬品(販売名)", "販売名"],
     "involvement": ["医薬品の関与"],
     "reaction": ["有害事象"],
+    # --- dedup 補助列(hard-require しない。無いと degrade) ---
+    # sex/age/onset_date が欠けると重複排除を無効化(全症例単独グループ)。
+    # report_period は重複キーではなく代表症例のタイブレーク専用。
+    "sex": ["性別"],
+    "age": ["年齢"],
+    "report_period": ["報告年度・四半期", "報告年度"],  # タイブレーク専用
+    "onset_date": ["有害事象の発現日", "発現日"],
 }
 
 
 def _normalize(s: str) -> str:
     """全角/半角・空白を吸収した比較用キー。全角括弧（）→ () なども統一。"""
     return unicodedata.normalize("NFKC", str(s)).replace(" ", "").strip()
+
+
+def normalize_onset(value: str | None) -> str | None:
+    """有害事象の発現日を「厳密に8桁の妥当な暦日」に正規化する。
+
+    JADER の発現日は混在精度(YYYYMMDD 76%, YYYYMM 9%, その他)。重複判定では
+    保守側に倒し、8桁 YYYYMMDD かつ妥当な暦日のときだけ採用する。それ以外
+    (6桁/4桁/区切り入り/無効暦日/欠損)は None を返し、重複確定に使わない。
+    """
+    if value is None:
+        return None
+    s = str(value).strip()
+    if len(s) != 8 or not s.isdigit():
+        return None
+    try:
+        datetime.strptime(s, "%Y%m%d")
+    except ValueError:
+        return None
+    return s
 
 
 def resolve_column(columns: list[str], candidates: list[str]) -> str | None:
@@ -232,6 +259,206 @@ def _build_database(con: duckdb.DuckDBPyConnection, input_paths: list[Path]) -> 
     print(f"  医薬品(一般名, distinct): {n_drug:,}")
     print(f"  有害事象(distinct):       {n_event:,}")
 
+    _build_dedup(con, demo_cols, drug_cols, reac_cols)
+
+
+def _build_dedup(
+    con: duckdb.DuckDBPyConnection,
+    demo_cols: list[str],
+    drug_cols: list[str],
+    reac_cols: list[str],
+) -> None:
+    """決定論キーで症例を束ね、非破壊の重複グループ表とビューを作る。
+
+    キー = 性別 + 年齢層 + 被疑薬成分集合 + PT集合 + 8桁発現日(全一致)。
+    欠損・曖昧値を含む症例は単独グループ。補助列が無ければ全症例単独に degrade。
+    代表選定は 2×2 に影響しない(グループ内はキー一致)。provenance 用に
+    demo 非空列数 → 報告年度四半期(文字列降順)→ 識別番号(大きい)で決定的に1件選ぶ
+    (タイブレークは決定性のみ保証。四半期の辞書順は厳密な新旧順ではない)。
+    """
+    case_demo = _require(demo_cols, "case_id")
+    case_drug = _require(drug_cols, "case_id")
+    case_reac = _require(reac_cols, "case_id")
+    generic = _require(drug_cols, "drug_generic")
+    involvement = _require(drug_cols, "involvement")
+    reaction = _require(reac_cols, "reaction")
+    sex_col = resolve_column(demo_cols, COLUMN_CANDIDATES["sex"])
+    age_col = resolve_column(demo_cols, COLUMN_CANDIDATES["age"])
+    period_col = resolve_column(demo_cols, COLUMN_CANDIDATES["report_period"])
+    onset_col = resolve_column(reac_cols, COLUMN_CANDIDATES["onset_date"])
+
+    cases = con.execute("SELECT case_id FROM v_case").pl()
+
+    # 補助列(性別・年齢・発現日)が揃わなければ重複排除を無効化(全員単独グループ)。
+    # 「黙ってスキップしない」方針に沿い、どの列が欠けて無効化したかを明示する。
+    if sex_col is None or age_col is None or onset_col is None:
+        missing = [
+            name
+            for name, col in [("性別", sex_col), ("年齢", age_col), ("発現日", onset_col)]
+            if col is None
+        ]
+        print(f"  重複排除を無効化(補助列欠如: {', '.join(missing)})— 全症例を単独グループとする")
+        dup = cases.with_columns(
+            pl.int_range(0, pl.len()).alias("dup_group_id"),
+            pl.lit(True).alias("is_representative"),
+        )
+        _write_dupgroup(con, dup)
+        return
+
+    # 被疑薬成分集合(NFKC 正規化 → distinct → ソート → 連結)
+    inv_val = INVOLVEMENT_VALUES[0]
+    drug_pairs = con.execute(
+        f'SELECT DISTINCT "{case_drug}" AS case_id, "{generic}" AS v FROM drug '
+        f'WHERE "{involvement}" = \'{inv_val}\' AND "{generic}" IS NOT NULL '
+        f'AND "{generic}" <> \'\' AND "{case_drug}" IS NOT NULL AND "{case_drug}" <> \'\''
+    ).pl()
+    # 集合内側の区切りは ␞(U+241E)。外側のキー連結(␟, U+241F)と別文字にすることで、
+    # 薬剤名/PT に "|" 等が混じっても集合境界とフィールド境界が衝突しないようにする。
+    drug_set = (
+        drug_pairs.with_columns(
+            pl.col("v").str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars()
+        )
+        .group_by("case_id")
+        .agg(pl.col("v").unique().sort().str.join("␞").alias("drug_set"))
+    )
+
+    # PT集合
+    pt_rows = con.execute(
+        f'SELECT DISTINCT "{case_reac}" AS case_id, "{reaction}" AS v FROM reac '
+        f'WHERE "{reaction}" IS NOT NULL AND "{reaction}" <> \'\' '
+        f'AND "{case_reac}" IS NOT NULL AND "{case_reac}" <> \'\''
+    ).pl()
+    pt_set = (
+        pt_rows.with_columns(
+            pl.col("v").str.normalize("NFKC").str.replace_all(" ", "").str.strip_chars()
+        )
+        .group_by("case_id")
+        .agg(pl.col("v").unique().sort().str.join("␞").alias("pt_set"))
+    )
+
+    # 発現日 → 症例内で最早の妥当8桁(distinct 値だけ正規化して高速化)
+    onset_rows = con.execute(
+        f'SELECT "{case_reac}" AS case_id, "{onset_col}" AS onset FROM reac '
+        f'WHERE "{case_reac}" IS NOT NULL AND "{case_reac}" <> \'\''
+    ).pl()
+    onset_map = onset_rows.select("onset").unique().with_columns(
+        pl.col("onset").map_elements(normalize_onset, return_dtype=pl.String).alias("onset_norm")
+    )
+    onset_min = (
+        onset_rows.join(onset_map, on="onset", how="left")
+        .filter(pl.col("onset_norm").is_not_null())
+        .group_by("case_id")
+        .agg(pl.col("onset_norm").min().alias("onset_min"))
+    )
+
+    # demo 特徴量(性別・年齢・報告年度四半期・非空列数)。
+    # demo は累積配布で同一識別番号が別版(属性更新)で複数行入りうるため、
+    # 症例ごとに決定的に1行を選ぶ(keep="first" だとファイル読込順で採用属性が変わる)。
+    demo_df = con.execute(
+        "SELECT " + ", ".join(f'"{c}"' for c in demo_cols) + " FROM demo"
+    ).pl()
+    nonempty = pl.sum_horizontal(
+        [
+            (pl.col(c).is_not_null() & (pl.col(c).str.strip_chars() != "")).cast(pl.Int32)
+            for c in demo_cols
+        ]
+    ).alias("nonempty")
+    period_expr = (
+        pl.col(period_col).alias("period") if period_col else pl.lit("").alias("period")
+    )
+    demo_feat = (
+        demo_df.select(
+            pl.col(case_demo).alias("case_id"),
+            pl.col(sex_col).alias("sex"),
+            pl.col(age_col).alias("age"),
+            period_expr,
+            nonempty,
+        )
+        # 代表選定と同じ規則: 非空列数↓ → 四半期↓ → 性別・年齢の辞書順で先頭を採る。
+        .sort(
+            ["case_id", "nonempty", "period", "sex", "age"],
+            descending=[False, True, True, False, False],
+            nulls_last=True,
+        )
+        .group_by("case_id", maintain_order=True)
+        .first()
+    )
+
+    feat = (
+        cases.join(demo_feat, on="case_id", how="left")
+        .join(drug_set, on="case_id", how="left")
+        .join(pt_set, on="case_id", how="left")
+        .join(onset_min, on="case_id", how="left")
+    )
+
+    # キー妥当性: 性別は空/不明でない、年齢は数字始まりの年齢層、成分/PT/発現日あり
+    age_valid = pl.col("age").fill_null("").str.contains(r"^[0-9]")
+    sex_valid = (
+        pl.col("sex").fill_null("").str.strip_chars().is_in(["", "不明"]).not_()
+    )
+    key_valid = (
+        sex_valid
+        & age_valid
+        & pl.col("drug_set").is_not_null()
+        & pl.col("pt_set").is_not_null()
+        & pl.col("onset_min").is_not_null()
+    )
+    feat = feat.with_columns(
+        key_valid.alias("key_valid"),
+        pl.col("period").fill_null(""),
+        pl.col("nonempty").fill_null(0),
+    ).with_columns(
+        pl.when(key_valid)
+        .then(pl.concat_str(["sex", "age", "drug_set", "pt_set", "onset_min"], separator="␟"))
+        .otherwise(None)
+        .alias("key")
+    )
+
+    # グループID: 妥当キーは同一キーで同一ID、無効キーは各自ユニークID
+    valid = feat.filter(pl.col("key_valid")).with_columns(
+        (pl.col("key").rank("dense").cast(pl.Int64) - 1).alias("dup_group_id")
+    )
+    max_gid = int(valid["dup_group_id"].max()) if valid.height else -1
+    invalid = feat.filter(pl.col("key_valid").not_()).with_columns(
+        (pl.lit(max_gid + 1) + pl.int_range(0, pl.len())).alias("dup_group_id")
+    )
+    allrows = pl.concat(
+        [
+            valid.select("case_id", "dup_group_id", "nonempty", "period"),
+            invalid.select("case_id", "dup_group_id", "nonempty", "period"),
+        ]
+    )
+
+    # 代表: グループ内で 非空列数↓ → 報告年度四半期↓ → 識別番号↓ の先頭
+    ordered = allrows.sort(
+        ["dup_group_id", "nonempty", "period", "case_id"],
+        descending=[False, True, True, True],
+    )
+    reps = ordered.group_by("dup_group_id", maintain_order=True).first().select(
+        "dup_group_id", pl.col("case_id").alias("rep_id")
+    )
+    dup = (
+        allrows.join(reps, on="dup_group_id", how="left")
+        .with_columns((pl.col("case_id") == pl.col("rep_id")).alias("is_representative"))
+        .select("case_id", "dup_group_id", "is_representative")
+    )
+    _write_dupgroup(con, dup)
+
+
+def _write_dupgroup(con: duckdb.DuckDBPyConnection, dup: pl.DataFrame) -> None:
+    """重複グループ DataFrame を DuckDB へ書き、ビュー v_case_dupgroup / v_case_dedup を作る。"""
+    con.register("_dupgroup_df", dup)
+    con.execute("CREATE OR REPLACE TABLE case_dupgroup AS SELECT * FROM _dupgroup_df")
+    con.unregister("_dupgroup_df")
+    con.execute("CREATE OR REPLACE VIEW v_case_dupgroup AS SELECT * FROM case_dupgroup")
+    con.execute(
+        "CREATE OR REPLACE VIEW v_case_dedup AS "
+        "SELECT case_id FROM case_dupgroup WHERE is_representative"
+    )
+    n_case = con.execute("SELECT COUNT(*) FROM v_case").fetchone()[0]
+    n_rep = con.execute("SELECT COUNT(*) FROM v_case_dedup").fetchone()[0]
+    print(f"  重複グループ: 代表 {n_rep:,} / 全 {n_case:,} 症例(重複候補 {n_case - n_rep:,})")
+
 
 # --- シグナル検出 --------------------------------------------------------------
 @dataclass
@@ -259,11 +486,24 @@ class SignalResult:
 INVOLVEMENT_VALUES = ["被疑薬", "併用薬", "相互作用"]
 
 
+def _population(dedup: bool, involvement: str | None) -> str:
+    """2x2 の母集団ビュー名を返す。dedup 母集団は被疑薬解析専用。"""
+    if not dedup:
+        return "v_case"
+    if involvement != "被疑薬":
+        raise ValueError(
+            "dedup=True は involvement='被疑薬' のときのみ使えます"
+            "(重複キーは被疑薬成分で束ねるため、併用薬/相互作用/全関与の解析には使えません)。"
+        )
+    return "v_case_dedup"
+
+
 def _two_by_two(
     con: duckdb.DuckDBPyConnection,
     drug: str,
     event: str,
     involvement: str | None,
+    population: str = "v_case",
 ) -> tuple[int, int, int, int]:
     inv_clause = ""
     params: list = [drug]
@@ -281,7 +521,7 @@ def _two_by_two(
                 c.case_id IN (
                     SELECT case_id FROM v_case_event WHERE event = ?
                 ) AS has_event
-            FROM v_case c
+            FROM {population} c
         )
         SELECT
             SUM(CASE WHEN has_drug AND has_event           THEN 1 ELSE 0 END) AS a,
@@ -301,6 +541,7 @@ def compute_signal(
     event: str,
     involvement: str | None = None,
     min_cases: int = 3,
+    dedup: bool = False,
 ) -> SignalResult:
     """1 つの医薬品×有害事象について ROR / PRR とシグナル判定を返す。
 
@@ -308,8 +549,13 @@ def compute_signal(
     PRR = [a/(a+b)] / [c/(c+d)]
     シグナル(ROR): a>=min_cases かつ ROR の 95%CI 下限 > 1
     シグナル(PRR): a>=min_cases かつ PRR>=2 かつ chi2>=4
+
+    dedup=True は同一症例の重複報告(Task 3 の v_case_dedup)を代表症例のみに
+    畳んだ母集団で計算する感度分析用。重複キーが被疑薬成分に基づくため、
+    involvement='被疑薬' のときのみ使用でき、それ以外は ValueError。
     """
-    a, b, c, d = _two_by_two(con, drug, event, involvement)
+    population = _population(dedup, involvement)
+    a, b, c, d = _two_by_two(con, drug, event, involvement, population)
 
     ror = ror_low = ror_high = prr = chi2 = None
     if a > 0 and b > 0 and c > 0 and d > 0:
@@ -355,21 +601,45 @@ def top_values(
     con: duckdb.DuckDBPyConnection,
     target: str,
     limit: int = 300,
+    dedup: bool = False,
 ) -> list[str]:
-    """頻度上位の医薬品(一般名)または有害事象を返す。target は 'drug' か 'event'。"""
+    """頻度上位の医薬品(一般名)または有害事象。dedup=True は代表症例のみで集計。
+
+    ランキング用途のため compute_signal/screen_drug のような被疑薬限定ガードは掛けない
+    (全関与を対象にする)。dedup=True では母集団が v_case_dedup に切り替わるだけで、
+    非 dedup 側の v_case JOIN は挟まない(頻度順位に DEMO 非掲載除外は影響しないため)。
+    """
+    pop_join = "JOIN v_case_dedup USING (case_id)" if dedup else ""
     if target == "drug":
-        sql = """
-            SELECT drug AS name FROM v_case_drug
+        sql = f"""
+            SELECT drug AS name FROM v_case_drug {pop_join}
             GROUP BY drug ORDER BY COUNT(DISTINCT case_id) DESC LIMIT ?
         """
     elif target == "event":
-        sql = """
-            SELECT event AS name FROM v_case_event
+        sql = f"""
+            SELECT event AS name FROM v_case_event {pop_join}
             GROUP BY event ORDER BY COUNT(DISTINCT case_id) DESC LIMIT ?
         """
     else:
         raise ValueError("target は 'drug' か 'event' を指定してください")
     return con.execute(sql, [limit]).pl()["name"].to_list()
+
+
+def dup_groups(con: duckdb.DuckDBPyConnection, min_size: int = 2) -> pl.DataFrame:
+    """サイズ min_size 以上の重複グループを返す(誤統合の目視点検用)。
+
+    JADER にはナラティブや gold standard が無いため精度は数値化できない。
+    Kiguba 2024 が推奨する手動確認(spot-check)の入口として使う。
+    """
+    return con.execute(
+        """
+        SELECT dup_group_id, COUNT(*) AS n, list(case_id) AS case_ids
+        FROM case_dupgroup
+        GROUP BY dup_group_id HAVING COUNT(*) >= ?
+        ORDER BY n DESC, dup_group_id
+        """,
+        [min_size],
+    ).pl()
 
 
 def _add_stats(df: pl.DataFrame, min_cases: int = 3) -> pl.DataFrame:
@@ -412,26 +682,32 @@ def screen_drug(
     involvement: str | None = None,
     top_n: int = 30,
     min_cases: int = 3,
+    dedup: bool = False,
 ) -> pl.DataFrame:
     """1 つの医薬品について、共起する有害事象の 2x2 を一括構築し ROR/PRR を計算。
 
     2x2 を SQL で全事象ぶん一度に作り、統計量は polars でベクトル計算する。
     戻り値は ROR 降順に並んだ polars DataFrame。
 
-    母集団は compute_signal と同じく v_case(DEMO 由来)。DRUG/REAC 側にしか
-    現れない識別番号を除外しないと d が負になりうるため、必ず v_case と突合する。
+    母集団は compute_signal と同じく既定で v_case(DEMO 由来)。DRUG/REAC 側にしか
+    現れない識別番号を除外しないと d が負になりうるため、必ず母集団ビューと突合する。
+
+    dedup=True は同一症例の重複報告(Task 3 の v_case_dedup)を代表症例のみに
+    畳んだ母集団で計算する感度分析用。重複キーが被疑薬成分に基づくため、
+    involvement='被疑薬' のときのみ使用でき、それ以外は ValueError(compute_signal と同じ)。
     """
+    population = _population(dedup, involvement)
     inv_clause = ""
     dcase_params: list = [drug]
     if involvement:
         inv_clause = "AND cd.involvement = ?"
         dcase_params = [drug, involvement]
 
-    n_total = con.execute("SELECT COUNT(*) FROM v_case").fetchone()[0]
+    n_total = con.execute(f"SELECT COUNT(*) FROM {population}").fetchone()[0]
     drug_total = con.execute(
         f"""
         SELECT COUNT(DISTINCT cd.case_id)
-        FROM v_case_drug cd JOIN v_case USING (case_id)
+        FROM v_case_drug cd JOIN {population} USING (case_id)
         WHERE cd.drug = ? {inv_clause}
         """,
         dcase_params,
@@ -441,12 +717,12 @@ def screen_drug(
     sql = f"""
         WITH dcases AS (
             SELECT DISTINCT cd.case_id
-            FROM v_case_drug cd JOIN v_case USING (case_id)
+            FROM v_case_drug cd JOIN {population} USING (case_id)
             WHERE cd.drug = ? {inv_clause}
         ),
         ecases AS (
             SELECT DISTINCT ce.case_id, ce.event
-            FROM v_case_event ce JOIN v_case USING (case_id)
+            FROM v_case_event ce JOIN {population} USING (case_id)
         )
         SELECT
             e.event AS event,
