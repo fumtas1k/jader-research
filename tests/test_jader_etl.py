@@ -221,3 +221,15 @@ def test_top_values(con):
     assert etl.top_values(con, "event", 5)[0] == "事象E"
     with pytest.raises(ValueError):
         etl.top_values(con, "banana")
+
+
+def test_normalize_onset_valid_and_invalid():
+    assert etl.normalize_onset("20200101") == "20200101"
+    assert etl.normalize_onset(" 20200101 ") == "20200101"  # 前後空白は許容
+    assert etl.normalize_onset("20200230") is None  # 無効暦日(2月30日)
+    assert etl.normalize_onset("202001") is None     # 6桁(月まで)
+    assert etl.normalize_onset("2020") is None       # 年のみ
+    assert etl.normalize_onset("2020010") is None     # 7桁
+    assert etl.normalize_onset("2020-01-01") is None # 区切り入りは非対象
+    assert etl.normalize_onset("") is None
+    assert etl.normalize_onset(None) is None

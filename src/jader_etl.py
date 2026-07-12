@@ -31,6 +31,7 @@ import unicodedata
 import zipfile
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import duckdb
@@ -58,6 +59,25 @@ COLUMN_CANDIDATES = {
 def _normalize(s: str) -> str:
     """全角/半角・空白を吸収した比較用キー。全角括弧（）→ () なども統一。"""
     return unicodedata.normalize("NFKC", str(s)).replace(" ", "").strip()
+
+
+def normalize_onset(value: str | None) -> str | None:
+    """有害事象の発現日を「厳密に8桁の妥当な暦日」に正規化する。
+
+    JADER の発現日は混在精度(YYYYMMDD 76%, YYYYMM 9%, その他)。重複判定では
+    保守側に倒し、8桁 YYYYMMDD かつ妥当な暦日のときだけ採用する。それ以外
+    (6桁/4桁/区切り入り/無効暦日/欠損)は None を返し、重複確定に使わない。
+    """
+    if value is None:
+        return None
+    s = str(value).strip()
+    if len(s) != 8 or not s.isdigit():
+        return None
+    try:
+        datetime.strptime(s, "%Y%m%d")
+    except ValueError:
+        return None
+    return s
 
 
 def resolve_column(columns: list[str], candidates: list[str]) -> str | None:
