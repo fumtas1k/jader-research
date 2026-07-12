@@ -465,11 +465,24 @@ class SignalResult:
 INVOLVEMENT_VALUES = ["被疑薬", "併用薬", "相互作用"]
 
 
+def _population(dedup: bool, involvement: str | None) -> str:
+    """2x2 の母集団ビュー名を返す。dedup 母集団は被疑薬解析専用。"""
+    if not dedup:
+        return "v_case"
+    if involvement != "被疑薬":
+        raise ValueError(
+            "dedup=True は involvement='被疑薬' のときのみ使えます"
+            "(重複キーは被疑薬成分で束ねるため、併用薬/相互作用/全関与の解析には使えません)。"
+        )
+    return "v_case_dedup"
+
+
 def _two_by_two(
     con: duckdb.DuckDBPyConnection,
     drug: str,
     event: str,
     involvement: str | None,
+    population: str = "v_case",
 ) -> tuple[int, int, int, int]:
     inv_clause = ""
     params: list = [drug]
@@ -487,7 +500,7 @@ def _two_by_two(
                 c.case_id IN (
                     SELECT case_id FROM v_case_event WHERE event = ?
                 ) AS has_event
-            FROM v_case c
+            FROM {population} c
         )
         SELECT
             SUM(CASE WHEN has_drug AND has_event           THEN 1 ELSE 0 END) AS a,
@@ -507,6 +520,7 @@ def compute_signal(
     event: str,
     involvement: str | None = None,
     min_cases: int = 3,
+    dedup: bool = False,
 ) -> SignalResult:
     """1 つの医薬品×有害事象について ROR / PRR とシグナル判定を返す。
 
@@ -514,8 +528,13 @@ def compute_signal(
     PRR = [a/(a+b)] / [c/(c+d)]
     シグナル(ROR): a>=min_cases かつ ROR の 95%CI 下限 > 1
     シグナル(PRR): a>=min_cases かつ PRR>=2 かつ chi2>=4
+
+    dedup=True は同一症例の重複報告(Task 3 の v_case_dedup)を代表症例のみに
+    畳んだ母集団で計算する感度分析用。重複キーが被疑薬成分に基づくため、
+    involvement='被疑薬' のときのみ使用でき、それ以外は ValueError。
     """
-    a, b, c, d = _two_by_two(con, drug, event, involvement)
+    population = _population(dedup, involvement)
+    a, b, c, d = _two_by_two(con, drug, event, involvement, population)
 
     ror = ror_low = ror_high = prr = chi2 = None
     if a > 0 and b > 0 and c > 0 and d > 0:

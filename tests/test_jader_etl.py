@@ -350,6 +350,27 @@ def test_dedup_triple_merged(dedup_con):
     assert n_rep == 1
 
 
+def test_dedup_sensitivity_compute_signal(dedup_con):
+    # 薬A×事象E: D001,D002 が同一被疑薬・同一事象。dedup で a が 2→1 に減る
+    raw = etl.compute_signal(dedup_con, "薬A", "事象E", "被疑薬", min_cases=1)
+    ded = etl.compute_signal(dedup_con, "薬A", "事象E", "被疑薬", min_cases=1, dedup=True)
+    assert raw.a == 2
+    assert ded.a == 1  # 重複が 1 件に畳まれる
+
+
+def test_dedup_requires_suspect_involvement(dedup_con):
+    with pytest.raises(ValueError, match="被疑薬"):
+        etl.compute_signal(dedup_con, "薬A", "事象E", "併用薬", dedup=True)
+    with pytest.raises(ValueError, match="被疑薬"):
+        etl.compute_signal(dedup_con, "薬A", "事象E", None, dedup=True)
+
+
+def test_dedup_false_is_backward_compatible(con):
+    # 既存フィクスチャで dedup=False が従来値と一致
+    res = etl.compute_signal(con, "薬A", "事象E", "被疑薬")
+    assert (res.a, res.b, res.c, res.d) == (10, 10, 5, 75)
+
+
 def test_dedup_not_merged_cases(dedup_con):
     # 日付違い / 6桁 / 性別不明 / 無効暦日 はいずれも統合されない
     assert _group_of(dedup_con, "D020") != _group_of(dedup_con, "D021")  # 1日違い
