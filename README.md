@@ -69,12 +69,27 @@ uv run pytest
 
 テストは合成データで完結するため JADER データは不要です(CI でも同じものが走ります)。
 
-### 5. (任意)Claude Code / marimo-pair
+### 5. Claude Code / marimo-pair で対話型解析(基本ワークフロー)
 
-Claude Code は `postCreate` で導入済み。初回のみ `claude` を実行し、各自の
-アカウントで認証してください(認証情報はイメージに焼かれません)。
-marimo を起動した状態で marimo-pair を使うと、実行中のノートブックセッションに
-エージェントを接続してペアプロできます。
+データ解析は **marimo-pair スキルを使った対話型のペアプロで進める想定**です。
+ノートブックを手で編集するだけでも解析できますが、探索的な集計・可視化の
+試行錯誤はエージェントとの対話で回すのが基本の進め方です。
+
+Claude Code と marimo-pair スキルは `postCreate` で導入済みです
+(スキルは `~/.claude/skills` に入るため、リポジトリに差分は出ません)。
+
+1. 初回のみ `claude` を実行し、各自のアカウントで認証する
+   (認証情報はイメージに焼かれません)
+2. marimo を起動する: `uv run marimo edit notebooks/ror_analysis.py`
+3. 別ターミナルで `claude` を起動し、やりたい解析を日本語で依頼する。
+   marimo が起動していれば marimo-pair が実行中のノートブックセッションに接続し、
+   セルの追加・編集と実行結果の確認を対話しながら進められます。
+
+postCreate でスキルの導入に失敗した場合(ネットワーク等)は手動で入れ直せます:
+
+```bash
+uvx deno -A npm:skills add marimo-team/marimo-pair -g -a claude-code -y
+```
 
 ## 手法メモ(シグナル検出)
 
