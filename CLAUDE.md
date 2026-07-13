@@ -68,7 +68,10 @@ DuckDB テーブル `demo/drug/hist/reac` → 正規化ビュー `v_case` / `v_c
 - **CLI の DB 構築はアトミック。** `.building` 一時ファイルに構築してから `replace`。
   症例は累積配布で重複しうるため、集計は必ず distinct case_id 単位。
 
-**marimo ノートブックの注意:** `notebooks/ror_analysis.py` は marimo 生成ファイル。
+**marimo ノートブックの注意:** データ解析は marimo-pair スキル(postCreate で
+`~/.claude/skills` に導入済み)で実行中の marimo セッションに接続し、対話的に進めるのが
+基本ワークフロー(手順は README の「Claude Code / marimo-pair」参照)。
+`notebooks/ror_analysis.py` は marimo 生成ファイル。
 セル間の依存はセル関数の引数名で決まるので、セル内で新しい名前(例: `etl`)を使うときは
 関数シグネチャにも追加すること。選択肢などの定数は `etl.INVOLVEMENT_VALUES` のように
 `src/jader_etl.py` 側を参照する(重複定義しない)。
