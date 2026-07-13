@@ -46,6 +46,10 @@ DuckDB テーブル `demo/drug/hist/reac` → 正規化ビュー `v_case` / `v_c
 - **統計ロジックは2系統ある:** `compute_signal`(スカラー、単一ペア)と
   `_add_stats`(polars ベクトル化、`screen_drug` の一括スクリーニング用)。
   式を変えるときは**両方**を揃える。一致は `test_screen_drug_matches_compute_signal` が担保。
+- **値の正規化ロジックも2系統ある(揃える):** 薬剤名/PT の比較用正規化は
+  スカラー `_normalize`(クエリ文字列用)と polars 式 `_normalize_value_expr`
+  (dedup キー構築・`v_case_*_norm` 構築用)の2実装。**両方**を揃えること
+  (食い違うと dedup 照合が壊れる)。一致は `test_normalize_scalar_matches_expr` が担保。
 - **列名はハードコードしない。** JADER の列名は日本語かつ表記ゆれ(全角括弧など)があるため
   `COLUMN_CANDIDATES` から `resolve_column`(NFKC 正規化 → 完全一致 → 部分一致)で解決し、
   見つからなければ実列名を添えて**明示的に失敗**させる。黙ってスキップしない
@@ -58,6 +62,8 @@ DuckDB テーブル `demo/drug/hist/reac` → 正規化ビュー `v_case` / `v_c
   PT集合+8桁発現日 完全一致)で束ねる**非破壊フラグ**(`v_case_dupgroup`/`v_case_dedup`)を
   追加した。これは**被疑薬解析専用の感度分析**(`compute_signal`/`screen_drug` の
   `dedup=True`)であり、既定の `v_case` は不変(「報告回数を使わない」不変条件も維持)。
+  `dedup=True` の 2×2 照合は正規化名の `v_case_drug_norm`/`v_case_event_norm` を使い、
+  キーの束ね方と揃える(表記ゆれで統合された代表症例が生値照合から脱落しない)。
   詳細・根拠・引用文献は `docs/ETL/README.md`。
 - **CLI の DB 構築はアトミック。** `.building` 一時ファイルに構築してから `replace`。
   症例は累積配布で重複しうるため、集計は必ず distinct case_id 単位。
